@@ -129,8 +129,14 @@
   const DETENT = 0.8;
   const DRAG_THRESHOLD_PX = 3;
 
+  function stripContextWindowSuffix(text) {
+    return String(text || '')
+      .replace(/\s*[·•|]\s*(?:\d+(?:\.\d+)?\s*[kKmMgG]\b|default|standard|标准|標準).*$/i, '')
+      .trim();
+  }
+
   function normalizeEffortBadgeText(text) {
-    const raw = String(text || '').trim().toLowerCase();
+    const raw = stripContextWindowSuffix(text).toLowerCase();
     if (!raw) return '';
     if (/\bmax\b/.test(raw)) return 'max';
     if (/\bxhigh\b/.test(raw)) return 'xhigh';
@@ -151,15 +157,74 @@
     return '';
   }
 
+  const CJK_EFFORT_MAP = Object.freeze({
+    极限: 'max', 極限: 'max', 极高: 'max', 極高: 'max', 最大: 'max',
+    极限推理: 'max', 極限推理: 'max', 最大推論: 'max',
+    超高: 'xhigh', 超强: 'xhigh', 超強: 'xhigh',
+    超强推理: 'xhigh', 超強推理: 'xhigh', 超高推論: 'xhigh',
+    高: 'high', 高推理: 'high', 高推論: 'high',
+    中: 'medium', 中等: 'medium', 中推理: 'medium', 中推論: 'medium',
+    低: 'low', 低推理: 'low', 低推論: 'low',
+    极低: 'minimal', 極低: 'minimal', 最低: 'minimal',
+    轻: 'light', 輕: 'light', 轻度: 'light', 輕度: 'light',
+    额外: 'xhigh', 額外: 'xhigh',
+  });
+
   function parseModelLabelEffort(label) {
-    const raw = String(label || '').trim();
-    const m = raw.match(/^(.+?)\s*(?:\((None|Off|Minimal|Light|Low|Medium|High|Extra|XHigh|Max|Ultra)\)|\s+(None|Off|Minimal|Light|Low|Medium|High|Extra|XHigh|Max|Ultra))\s*$/i);
-    if (!m) return { base: raw, effort: '' };
-    const rawEff = (m[2] || m[3] || '').toLowerCase();
-    return {
-      base: m[1].trim(),
-      effort: rawEff === 'extra' ? 'xhigh' : rawEff,
-    };
+    const raw = stripContextWindowSuffix(label);
+    if (!raw) return { base: '', effort: '' };
+    const enMatch = raw.match(
+      /^(.+?)\s*(?:\((None|Off|Minimal|Light|Low|Medium|High|Extra|XHigh|Max|Ultra)(?:\s+thinking)?\)|\s+(None|Off|Minimal|Light|Low|Medium|High|Extra|XHigh|Max|Ultra))\s*$/i
+    );
+    if (enMatch) {
+      const rawEff = (enMatch[2] || enMatch[3] || '').toLowerCase();
+      return {
+        base: enMatch[1].trim(),
+        effort: rawEff === 'extra' ? 'xhigh' : rawEff,
+      };
+    }
+    // Support localized/2.38.0 suffixes such as "Gemini 4 Hydrogen 高" or "Gemini 4 Hydrogen高"
+    const cjkMatch = raw.match(
+      /^(.+?)(?:\s*[（(]\s*(极限推理|極限推理|超强推理|超強推理|最大推論|超高推論|高推理|中推理|低推理|高推論|中推論|低推論|极限|極限|极高|極高|最大|超高|超强|超強|极低|極低|最低|轻度|輕度|额外|額外|中等|高|中|低|轻|輕)\s*[）)]|\s+(极限推理|極限推理|超强推理|超強推理|最大推論|超高推論|高推理|中推理|低推理|高推論|中推論|低推論|极限|極限|极高|極高|最大|超高|超强|超強|极低|極低|最低|轻度|輕度|额外|額外|中等|高|中|低|轻|輕)|(?<=[a-zA-Z0-9)])(极限推理|極限推理|超强推理|超強推理|最大推論|超高推論|高推理|中推理|低推理|高推論|中推論|低推論|极限|極限|极高|極高|最大|超高|超强|超強|极低|極低|最低|轻度|輕度|额外|額外|中等|高|中|低|轻|輕))\s*$/
+    );
+    if (cjkMatch) {
+      const token = cjkMatch[2] || cjkMatch[3] || cjkMatch[4] || '';
+      const mapped = CJK_EFFORT_MAP[token] || '';
+      if (mapped) {
+        return { base: cjkMatch[1].trim(), effort: mapped };
+      }
+    }
+    return { base: raw, effort: '' };
+  }
+
+  const MODEL_ID_EFFORT_RE = /-(none|off|minimal|light|low|medium|high|xhigh|max|ultra)$/i;
+
+  function resolveModelOptionMeta(opt, groupedModels) {
+    if (!opt || typeof opt !== 'object') return { base: '', effort: '', groupKey: '' };
+    const parsedLabel = parseModelLabelEffort(opt.label);
+    const modelId = typeof opt.modelId === 'string' ? opt.modelId.trim() : '';
+    let effort = parsedLabel.effort;
+    let base = parsedLabel.base;
+    let groupKey = '';
+
+    if (modelId) {
+      const m = MODEL_ID_EFFORT_RE.exec(modelId);
+      if (m) {
+        const idEffort = m[1].toLowerCase();
+        effort = effort || (idEffort === 'extra' ? 'xhigh' : idEffort);
+        groupKey = modelId.slice(0, modelId.length - m[0].length);
+      }
+      if (groupedModels && typeof groupedModels === 'object') {
+        const groupEntry =
+          groupedModels instanceof Map
+            ? groupedModels.get(groupKey || modelId)
+            : groupedModels[groupKey || modelId];
+        if (groupEntry && groupEntry.displayName) {
+          base = String(groupEntry.displayName).trim();
+        }
+      }
+    }
+    return { base, effort, groupKey };
   }
 
   function orderEffortSteps(steps) {
@@ -172,21 +237,29 @@
     return list;
   }
 
-  function resolveClaudeEffortSteps(modelOptions, selectedLabel, badgeEffort) {
+  function resolveClaudeEffortSteps(modelOptions, selectedLabel, badgeEffort, extraMeta) {
+    const groupedModels = extraMeta?.groupedModels || null;
+    const selectedOpt = extraMeta?.selectedModel || null;
+    const selMeta = selectedOpt ? resolveModelOptionMeta(selectedOpt, groupedModels) : null;
     const parsed = parseModelLabelEffort(selectedLabel);
     const rawBadge = String(badgeEffort || '').trim().toLowerCase();
     const preferExtra = rawBadge === 'extra' || (!rawBadge && /\bextra\b/i.test(String(selectedLabel || '')));
     const normBadge = preferExtra ? 'xhigh' : rawBadge;
-    const currentEffort = (EFFORT_BY_ID[normBadge] ? normBadge : '') || parsed.effort || 'high';
-    const baseName = parsed.base || 'Model';
+    const currentEffort = (EFFORT_BY_ID[normBadge] ? normBadge : '') || parsed.effort || selMeta?.effort || 'high';
+    const baseName = selMeta?.base || parsed.base || 'Model';
+    const targetGroupKey = selMeta?.groupKey || '';
 
     const optionByEffort = new Map();
     if (Array.isArray(modelOptions)) {
       for (const opt of modelOptions) {
         if (!opt || opt.disabled) continue;
-        const p = parseModelLabelEffort(opt.label);
-        if (p.effort && p.base.toLowerCase() === baseName.toLowerCase() && !optionByEffort.has(p.effort)) {
-          optionByEffort.set(p.effort, opt);
+        const m = resolveModelOptionMeta(opt, groupedModels);
+        if (!m.effort) continue;
+        const matchesFamily =
+          (targetGroupKey && m.groupKey && m.groupKey === targetGroupKey) ||
+          (m.base && baseName && m.base.toLowerCase() === baseName.toLowerCase());
+        if (matchesFamily && !optionByEffort.has(m.effort)) {
+          optionByEffort.set(m.effort, opt);
         }
       }
     }
@@ -523,22 +596,26 @@
     return id ? id.charAt(0).toUpperCase() + id.slice(1) : pickEffortText({ 'zh-CN': '默认', 'zh-TW': '預設', yue: '預設', en: 'Default', ja: 'デフォルト' }, langOrZh);
   }
 
-  function resolvePerformancePresets(modelOptions, selectedLabel, badgeEffort, zh) {
-    const opts = Array.isArray(modelOptions) ? modelOptions.filter((o) => o && !o.disabled && o.label) : [];
+  function resolvePerformancePresets(modelOptions, selectedLabel, badgeEffort, zh, extraMeta) {
+    const groupedModels = extraMeta?.groupedModels || null;
+    const selectedOpt = extraMeta?.selectedModel || null;
+    const selMeta = selectedOpt ? resolveModelOptionMeta(selectedOpt, groupedModels) : null;
+    const opts = Array.isArray(modelOptions) ? modelOptions.filter((o) => o && !o.disabled && (o.label || o.modelId)) : [];
     const curParsed = parseModelLabelEffort(selectedLabel);
+    const curBase = selMeta?.base || curParsed.base;
     const curLabel = String(selectedLabel || '').trim();
     const rawBadge = String(badgeEffort || '').trim().toLowerCase();
     const preferExtra = rawBadge === 'extra' || (!rawBadge && /\bextra\b/i.test(curLabel));
     const normBadge = preferExtra ? 'xhigh' : rawBadge;
-    const curEffort = (EFFORT_BY_ID[normBadge] ? normBadge : '') || curParsed.effort || 'high';
+    const curEffort = (EFFORT_BY_ID[normBadge] ? normBadge : '') || curParsed.effort || selMeta?.effort || 'high';
 
     const byFamily = new Map();
     for (const opt of opts) {
-      const p = parseModelLabelEffort(opt.label);
-      if (!p.effort) continue;
-      const key = p.base.toLowerCase();
-      if (!byFamily.has(key)) byFamily.set(key, { base: p.base, map: new Map() });
-      if (!byFamily.get(key).map.has(p.effort)) byFamily.get(key).map.set(p.effort, opt);
+      const m = resolveModelOptionMeta(opt, groupedModels);
+      if (!m.effort || !m.base) continue;
+      const key = (m.groupKey || m.base).toLowerCase();
+      if (!byFamily.has(key)) byFamily.set(key, { base: m.base, map: new Map() });
+      if (!byFamily.get(key).map.has(m.effort)) byFamily.get(key).map.set(m.effort, opt);
     }
 
     const findFamily = (re) => {
@@ -561,11 +638,12 @@
     const neonFam = findFamily(/\bneon\b/i);
     const argonFam = findFamily(/\bargon\b/i);
     const hydroFam = findFamily(/\bhydrogen\b/i);
+    const carbonFam = findFamily(/\bcarbon\b/i);
     const sonnetFam = findFamily(/\bsonnet\b/i);
     const opusFam = findFamily(/\bopus\b/i);
 
     let chosen = [];
-    if (/claude|sonnet|opus/i.test(curParsed.base) && sonnetFam && opusFam) {
+    if (/claude|sonnet|opus/i.test(curBase) && sonnetFam && opusFam) {
       chosen = [
         pickOption(sonnetFam, ['low', 'medium']),
         pickOption(sonnetFam, ['medium', 'high']),
@@ -574,7 +652,7 @@
         pickOption(opusFam, ['medium', 'high']),
         pickOption(opusFam, ['high', 'xhigh', 'max']),
       ].filter(Boolean);
-    } else if (/(?:argon|neon)/i.test(curParsed.base) && flashFam && (neonFam || argonFam)) {
+    } else if (/(?:argon|neon)/i.test(curBase) && flashFam && (neonFam || argonFam)) {
       const fastProFam = neonFam || argonFam;
       chosen = [
         pickOption(flashFam, ['low', 'medium']),
@@ -584,10 +662,10 @@
         pickOption(fastProFam, ['medium', 'high']),
         pickOption(fastProFam, ['high', 'xhigh', 'max']),
       ].filter(Boolean);
-    } else if (flashFam && (hydroFam || neonFam || argonFam)) {
-      const proFam = hydroFam || neonFam || argonFam;
+    } else if (flashFam && (hydroFam || carbonFam || neonFam || argonFam)) {
+      const proFam = hydroFam || carbonFam || neonFam || argonFam;
       const proMidChoice =
-        curParsed.base.toLowerCase() === proFam.base.toLowerCase() && curEffort === 'medium'
+        curBase.toLowerCase() === proFam.base.toLowerCase() && curEffort === 'medium'
           ? ['medium', 'low']
           : ['low', 'medium'];
       chosen = [
@@ -605,7 +683,7 @@
       const seenLabels = new Set();
       const deduped = [];
       for (const c of chosen) {
-        const key = String(c.option?.label || `${c.base}:${c.effort}`);
+        const key = String(c.option?.modelId || c.option?.label || `${c.base}:${c.effort}`);
         if (seenLabels.has(key)) continue;
         seenLabels.add(key);
         deduped.push(c);
@@ -615,7 +693,7 @@
     }
 
     if (chosen.length < 2) {
-      const claude = resolveClaudeEffortSteps(opts, selectedLabel, badgeEffort);
+      const claude = resolveClaudeEffortSteps(opts, selectedLabel, badgeEffort, extraMeta);
       if (opts.length > 0 && claude.steps.some((s) => s.option)) {
         chosen = claude.steps.map((s) => ({ effort: s.id, option: s.option, base: claude.baseName }));
       } else {
@@ -656,12 +734,15 @@
     });
 
     let activeIdx = -1;
-    if (curLabel) {
+    if (selectedOpt?.modelId) {
+      activeIdx = presets.findIndex((p) => p.option?.modelId && p.option.modelId === selectedOpt.modelId);
+    }
+    if (activeIdx < 0 && curLabel) {
       activeIdx = presets.findIndex((p) => p.fullLabel.toLowerCase() === curLabel.toLowerCase());
     }
-    if (activeIdx < 0 && curParsed.base) {
+    if (activeIdx < 0 && curBase) {
       activeIdx = presets.findIndex(
-        (p) => p.baseName.toLowerCase() === curParsed.base.toLowerCase() && p.effort === curEffort
+        (p) => p.baseName.toLowerCase() === curBase.toLowerCase() && p.effort === curEffort
       );
     }
     if (activeIdx < 0) {
@@ -949,6 +1030,7 @@
     DRAG_THRESHOLD_PX,
     normalizeEffortBadgeText,
     parseModelLabelEffort,
+    resolveModelOptionMeta,
     orderEffortSteps,
     resolveClaudeEffortSteps,
     dampTravel,

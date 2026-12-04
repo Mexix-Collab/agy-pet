@@ -228,3 +228,53 @@ test('normalizeEffortStyle and Codex effort math stay consistent with dsh-codex-
   assert.equal(m.x, 1);
   assert.equal(m.v, 0);
 });
+
+test('effort-core supports Antigravity 2.38.0 localized badges, context suffixes, and groupedModels/modelId effort mapping', () => {
+  assert.equal(effortCore.normalizeEffortBadgeText(' 高 · 1M'), 'high');
+  assert.equal(effortCore.normalizeEffortBadgeText(' High · 1M'), 'high');
+  assert.equal(effortCore.normalizeEffortBadgeText(' · 1M'), '');
+  assert.equal(effortCore.normalizeEffortBadgeText(' 超高 · 200K'), 'xhigh');
+
+  assert.deepEqual(effortCore.parseModelLabelEffort('Gemini 4 Hydrogen 高 · 1M'), {
+    base: 'Gemini 4 Hydrogen',
+    effort: 'high',
+  });
+  assert.deepEqual(effortCore.parseModelLabelEffort('Gemini 4 Hydrogen高'), {
+    base: 'Gemini 4 Hydrogen',
+    effort: 'high',
+  });
+
+  const modelOptions = [
+    { label: 'Gemini 4 Flash', modelId: 'gemini-4-flash-low' },
+    { label: 'Gemini 4 Flash', modelId: 'gemini-4-flash-medium' },
+    { label: 'Gemini 4 Flash', modelId: 'gemini-4-flash-high' },
+    { label: 'Gemini 4 Hydrogen', modelId: 'gemini-4-hydrogen-low' },
+    { label: 'Gemini 4 Hydrogen', modelId: 'gemini-4-hydrogen-medium' },
+    { label: 'Gemini 4 Hydrogen', modelId: 'gemini-4-hydrogen-high' },
+    { label: 'Gemini 4 Hydrogen', modelId: 'gemini-4-hydrogen-xhigh' },
+  ];
+  const groupedModels = {
+    'gemini-4-flash': { displayName: 'Gemini 4 Flash' },
+    'gemini-4-hydrogen': { displayName: 'Gemini 4 Hydrogen' },
+  };
+  const stepsRes = effortCore.resolveClaudeEffortSteps(modelOptions, 'Gemini 4 Hydrogen', 'high', {
+    selectedModel: modelOptions[5],
+    groupedModels,
+  });
+  assert.equal(stepsRes.baseName, 'Gemini 4 Hydrogen');
+  assert.deepEqual(
+    stepsRes.steps.map((s) => s.id),
+    ['low', 'medium', 'high', 'xhigh']
+  );
+  assert.equal(stepsRes.steps[0].option.modelId, 'gemini-4-hydrogen-low');
+  assert.equal(stepsRes.selectedIdx, 2);
+
+  const perfRes = effortCore.resolvePerformancePresets(modelOptions, 'Gemini 4 Hydrogen 高 · 1M', 'high', true, {
+    selectedModel: modelOptions[5],
+    groupedModels,
+  });
+  assert.equal(perfRes.presets.length, 6);
+  assert.equal(perfRes.presets[0].option.modelId, 'gemini-4-flash-low');
+  assert.equal(perfRes.presets[4].option.modelId, 'gemini-4-hydrogen-high');
+  assert.equal(perfRes.activeIdx, 4);
+});

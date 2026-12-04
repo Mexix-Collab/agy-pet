@@ -52,6 +52,8 @@ function buildInstaller({ outputPath, configPath, version = cdp.PLUGIN_VERSION, 
     const commonMiniJson = path.join(ROOT_DIR, 'installer', 'common', 'MiniJson.cs');
     const commonCdpClient = path.join(ROOT_DIR, 'installer', 'common', 'CdpClient.cs');
     const commonAgyFast = path.join(ROOT_DIR, 'installer', 'common', 'AgyFastHelper.cs');
+    const commonAccountVault = path.join(ROOT_DIR, 'installer', 'common', 'AccountVaultHelper.cs');
+    const commonFileAction = path.join(ROOT_DIR, 'installer', 'common', 'FileActionHelper.cs');
     const watcherMain = path.join(ROOT_DIR, 'installer', 'watcher', 'Program.cs');
     const watcherDesktopNeko = path.join(ROOT_DIR, 'installer', 'watcher', 'DesktopNeko.cs');
 
@@ -74,6 +76,8 @@ function buildInstaller({ outputPath, configPath, version = cdp.PLUGIN_VERSION, 
       commonMiniJson,
       commonCdpClient,
       commonAgyFast,
+      commonAccountVault,
+      commonFileAction,
       watcherMain,
       watcherDesktopNeko,
     ], { stdio: 'inherit' });

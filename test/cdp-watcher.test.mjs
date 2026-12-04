@@ -1500,6 +1500,20 @@ test('listPages includes Swarm sidecar iframe targets, excludes unrelated iframe
             url: 'data:text/html,<html></html>',
             webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/page/DATA_PAGE',
           },
+          {
+            id: 'MCP_APP_PAGE',
+            type: 'page',
+            title: 'MCP App',
+            url: 'agy-mcp-app://bridge-123/index.html',
+            webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/page/MCP_APP_PAGE',
+          },
+          {
+            id: 'ABOUT_BLANK',
+            type: 'page',
+            title: 'about:blank',
+            url: 'about:blank',
+            webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/page/ABOUT_BLANK',
+          },
         ])
       );
       return;

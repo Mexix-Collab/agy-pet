@@ -20,6 +20,9 @@
   "smoothCaret": true,
   "sidebarRestyle": true,
   "sidebarCompact": false,
+  "sidebarFoldEmpty": true,
+  "fileContextMenu": true,
+  "htmlBrowser": "ego",
   "placeholderStyle": "studio",
   "autoRelaunchWithCdp": true,
   "exitOnHostClose": false

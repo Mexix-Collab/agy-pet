@@ -5,11 +5,13 @@ using System.Diagnostics;
 using System.IO;
 using System.Management;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32;
 
 namespace AgyClaudeStyle
 {
@@ -45,7 +47,7 @@ namespace AgyClaudeStyle
             string manifestPath = Path.Combine(baseDir, "manifest.json");
             Dictionary<string, object> raw = MiniJson.ParseObject(File.ReadAllText(manifestPath, Encoding.UTF8));
             PluginManifest m = new PluginManifest();
-            m.Version = GetString(raw, "version", "2.0.0");
+            m.Version = GetString(raw, "version", "2.1.0");
             m.StyleId = GetString(raw, "styleId", "ag-claude-style-css");
             m.SettingBinding = GetString(raw, "settingBinding", "__agClaudeStyleSetting");
             m.RemoveExpression = GetString(raw, "removeExpression", "");
@@ -394,6 +396,8 @@ namespace AgyClaudeStyle
     {
         public const int DefaultStartupGraceSeconds = 90;
         private const int SW_RESTORE = 9;
+        private const uint WM_NULL = 0x0000;
+        private const uint SMTO_ABORTIFHUNG = 0x0002;
         private static readonly HttpClient SharedHttp = new HttpClient { Timeout = TimeSpan.FromMilliseconds(2000) };
 
         [DllImport("user32.dll")]
@@ -404,6 +408,12 @@ namespace AgyClaudeStyle
 
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
 
         public static string GetPortFilePath()
         {
@@ -990,28 +1000,245 @@ namespace AgyClaudeStyle
             }
         }
 
-        public static List<int> GetAntigravityProcessIds()
+        private static bool IsAntigravitySidecarCommandLine(string cmd)
+        {
+            if (string.IsNullOrEmpty(cmd)) return false;
+            return cmd.IndexOf("sidecar_sdk", StringComparison.OrdinalIgnoreCase) >= 0
+                || cmd.IndexOf("--import=", StringComparison.OrdinalIgnoreCase) >= 0
+                || cmd.IndexOf("agy-node", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static List<int> GetAntigravityProcessIdsInternal(bool includeSidecars)
         {
             List<int> pids = new List<int>();
+            bool queriedWmi = false;
             try
             {
-                Process[] procs = Process.GetProcessesByName("Antigravity");
-                for (int i = 0; i < procs.Length; i++)
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'Antigravity.exe'"))
+                using (ManagementObjectCollection results = searcher.Get())
                 {
-                    try
+                    queriedWmi = true;
+                    foreach (ManagementBaseObject obj in results)
                     {
-                        pids.Add(procs[i].Id);
-                    }
-                    catch { }
-                    finally
-                    {
-                        try { procs[i].Dispose(); } catch { }
+                        try
+                        {
+                            object pidObj = obj["ProcessId"];
+                            if (pidObj == null) continue;
+                            int pid = Convert.ToInt32(pidObj);
+                            string cmd = obj["CommandLine"] as string;
+                            if (!includeSidecars && IsAntigravitySidecarCommandLine(cmd)) continue;
+                            pids.Add(pid);
+                        }
+                        catch { }
+                        finally
+                        {
+                            try { obj.Dispose(); } catch { }
+                        }
                     }
                 }
             }
             catch { }
+
+            if (!queriedWmi)
+            {
+                try
+                {
+                    Process[] procs = Process.GetProcessesByName("Antigravity");
+                    for (int i = 0; i < procs.Length; i++)
+                    {
+                        try { pids.Add(procs[i].Id); }
+                        catch { }
+                        finally { try { procs[i].Dispose(); } catch { } }
+                    }
+                }
+                catch { }
+            }
             pids.Sort();
             return pids;
+        }
+
+        public static List<int> GetAntigravityProcessIds()
+        {
+            return GetAntigravityProcessIdsInternal(false);
+        }
+
+        private static List<int> GetAntigravityLanguageServerPids()
+        {
+            List<int> pids = new List<int>();
+            try
+            {
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    "SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name = 'language_server.exe'"))
+                using (ManagementObjectCollection results = searcher.Get())
+                {
+                    foreach (ManagementBaseObject obj in results)
+                    {
+                        try
+                        {
+                            object pidObj = obj["ProcessId"];
+                            if (pidObj == null) continue;
+                            string exe = (obj["ExecutablePath"] as string) ?? "";
+                            string cmd = (obj["CommandLine"] as string) ?? "";
+                            if (exe.IndexOf("Antigravity", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                cmd.IndexOf("Antigravity", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                pids.Add(Convert.ToInt32(pidObj));
+                            }
+                        }
+                        catch { }
+                        finally { try { obj.Dispose(); } catch { } }
+                    }
+                }
+            }
+            catch
+            {
+                try
+                {
+                    Process[] ls = Process.GetProcessesByName("language_server");
+                    for (int i = 0; i < ls.Length; i++)
+                    {
+                        try
+                        {
+                            string p = "";
+                            try { p = ls[i].MainModule.FileName; } catch { }
+                            if (p.IndexOf("Antigravity", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                pids.Add(ls[i].Id);
+                            }
+                        }
+                        catch { }
+                        finally { try { ls[i].Dispose(); } catch { } }
+                    }
+                }
+                catch { }
+            }
+            pids.Sort();
+            return pids;
+        }
+
+        private static void KillProcessTree(int pid)
+        {
+            if (pid <= 0) return;
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = "taskkill.exe";
+                psi.Arguments = "/PID " + pid + " /T /F";
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+                using (Process tk = Process.Start(psi))
+                {
+                    if (tk != null) tk.WaitForExit(3000);
+                }
+            }
+            catch { }
+            try
+            {
+                using (Process p = Process.GetProcessById(pid))
+                {
+                    if (!p.HasExited)
+                    {
+                        p.Kill();
+                        p.WaitForExit(1500);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static bool IsAntigravityWindowHung(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return false;
+            IntPtr res;
+            IntPtr ok = SendMessageTimeoutW(hWnd, WM_NULL, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 1500, out res);
+            return ok == IntPtr.Zero;
+        }
+
+        public static bool InspectAntigravityHealth(out bool hasVisibleWindow, out bool anyHungWindow, out double maxProcessAgeSec)
+        {
+            hasVisibleWindow = false;
+            anyHungWindow = false;
+            maxProcessAgeSec = 0.0;
+            List<int> pids = GetAntigravityProcessIdsInternal(false);
+            if (pids.Count == 0) return false;
+            DateTime nowUtc = DateTime.UtcNow;
+            for (int i = 0; i < pids.Count; i++)
+            {
+                try
+                {
+                    using (Process p = Process.GetProcessById(pids[i]))
+                    {
+                        if (p.HasExited) continue;
+                        try
+                        {
+                            double age = (nowUtc - p.StartTime.ToUniversalTime()).TotalSeconds;
+                            if (age > maxProcessAgeSec) maxProcessAgeSec = age;
+                        }
+                        catch { }
+                        IntPtr hWnd = p.MainWindowHandle;
+                        if (hWnd != IntPtr.Zero && IsWindowVisible(hWnd))
+                        {
+                            hasVisibleWindow = true;
+                            if (IsAntigravityWindowHung(hWnd))
+                            {
+                                anyHungWindow = true;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+            return true;
+        }
+
+        private static string GetLockFilePath()
+        {
+            string appData = Environment.GetEnvironmentVariable("APPDATA");
+            if (string.IsNullOrEmpty(appData))
+            {
+                appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            }
+            return Path.Combine(appData, "Antigravity", "lockfile");
+        }
+
+        public static void RemoveStaleLockFileIfNoHost()
+        {
+            try
+            {
+                if (GetAntigravityProcessIdsInternal(false).Count > 0) return;
+                string lockFile = GetLockFilePath();
+                if (File.Exists(lockFile)) File.Delete(lockFile);
+            }
+            catch { }
+        }
+
+        private static bool TryCloseBrowserViaCdp(int timeoutMs)
+        {
+            try
+            {
+                int? port = ReadPort(null);
+                if (!port.HasValue) return false;
+                string verUrl = string.Format("http://127.0.0.1:{0}/json/version", port.Value);
+                Task<string> getTask = SharedHttp.GetStringAsync(verUrl);
+                if (!getTask.Wait(Math.Min(1200, Math.Max(400, timeoutMs)))) return false;
+                Dictionary<string, object> info = MiniJson.ParseObject(getTask.Result);
+                string wsUrl = GetStr(info, "webSocketDebuggerUrl");
+                if (string.IsNullOrEmpty(wsUrl)) return false;
+                Task<CdpSession> connTask = CdpSession.ConnectAsync(wsUrl, 1000);
+                if (!connTask.Wait(1200)) return false;
+                using (CdpSession sess = connTask.Result)
+                {
+                    Task<Dictionary<string, object>> closeTask = sess.SendAsync("Browser.close", null, 1200);
+                    closeTask.Wait(1300);
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public static bool HasAntigravityCdpFlag()
@@ -1027,6 +1254,7 @@ namespace AgyClaudeStyle
                         try
                         {
                             string cmd = obj["CommandLine"] as string;
+                            if (IsAntigravitySidecarCommandLine(cmd)) continue;
                             if (!string.IsNullOrEmpty(cmd) &&
                                 cmd.IndexOf("--remote-debugging-port", StringComparison.OrdinalIgnoreCase) >= 0)
                             {
@@ -1157,9 +1385,12 @@ namespace AgyClaudeStyle
             try
             {
                 try { Environment.SetEnvironmentVariable("ELECTRON_RUN_AS_NODE", null); } catch { }
-                if (GetAntigravityProcessIds().Count == 0)
+                if (GetAntigravityProcessIdsInternal(false).Count == 0)
                 {
+                    // Clean up any orphaned language_server / sidecar left by an earlier crash before launching a fresh host
+                    CleanupOrphanSidecarsAndLanguageServers();
                     RemoveStalePortFile();
+                    RemoveStaleLockFileIfNoHost();
                 }
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = target;
@@ -1167,7 +1398,78 @@ namespace AgyClaudeStyle
                 psi.WorkingDirectory = Path.GetDirectoryName(target);
                 psi.UseShellExecute = false;
                 try { psi.EnvironmentVariables.Remove("ELECTRON_RUN_AS_NODE"); } catch { }
-                Process.Start(psi);
+                // 剥离 Agent 会话私有变量(ANTIGRAVITY_LS_ADDRESS / CSRF_TOKEN 等)，避免新实例误连其他会话的语言服务
+                try
+                {
+                    List<string> drop = new List<string>();
+                    foreach (System.Collections.DictionaryEntry de in psi.EnvironmentVariables)
+                    {
+                        string k = Convert.ToString(de.Key);
+                        if (k.StartsWith("ANTIGRAVITY_", StringComparison.OrdinalIgnoreCase) ||
+                            k.StartsWith("VSCODE_", StringComparison.OrdinalIgnoreCase)) drop.Add(k);
+                    }
+                    for (int i = 0; i < drop.Count; i++) psi.EnvironmentVariables.Remove(drop[i]);
+                }
+                catch { }
+                // 对齐 Windows 当前实时系统代理，彻底避免继承 explorer.exe 多天前的陈旧代理端口(如旧 v2rayN 10808)导致 language_server 拉不出模型
+                SyncSystemProxyToStartInfo(psi);
+                using (Process started = Process.Start(psi))
+                {
+                    return started != null;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string NormalizeProxyUrl(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            string s = raw.Trim();
+            if (s.IndexOf('=') >= 0)
+            {
+                string httpsVal = "";
+                string httpVal = "";
+                string[] parts = s.Split(';');
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    string p = parts[i].Trim();
+                    int eq = p.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string k = p.Substring(0, eq).Trim().ToLowerInvariant();
+                    string v = p.Substring(eq + 1).Trim();
+                    if (k == "https" && !string.IsNullOrEmpty(v)) httpsVal = v;
+                    else if (k == "http" && !string.IsNullOrEmpty(v)) httpVal = v;
+                }
+                s = !string.IsNullOrEmpty(httpsVal) ? httpsVal : httpVal;
+            }
+            if (string.IsNullOrEmpty(s)) return "";
+            if (s.IndexOf("://", StringComparison.Ordinal) < 0) s = "http://" + s;
+            return s;
+        }
+
+        private static bool IsLocalProxyReachable(string proxyUrl, out bool isLoopback)
+        {
+            isLoopback = false;
+            if (string.IsNullOrEmpty(proxyUrl)) return false;
+            try
+            {
+                Uri u = new Uri(proxyUrl);
+                string host = (u.Host ?? "").Trim().ToLowerInvariant();
+                if (host == "127.0.0.1" || host == "localhost" || host == "::1")
+                {
+                    isLoopback = true;
+                    int port = u.Port > 0 ? u.Port : 80;
+                    using (TcpClient tc = new TcpClient())
+                    {
+                        IAsyncResult ar = tc.BeginConnect(host == "localhost" ? "127.0.0.1" : host, port, null, null);
+                        if (!ar.AsyncWaitHandle.WaitOne(350)) return false;
+                        tc.EndConnect(ar);
+                        return tc.Connected;
+                    }
+                }
                 return true;
             }
             catch
@@ -1176,43 +1478,241 @@ namespace AgyClaudeStyle
             }
         }
 
-        public static bool RelaunchAntigravityWithCdp(string exePath, int port, int waitMs)
+        private static string ReadLiveWindowsProxyUrl()
         {
-            string target = !string.IsNullOrEmpty(exePath) ? exePath : FindAntigravityExePath();
-            if (string.IsNullOrEmpty(target) || !File.Exists(target)) return false;
-
             try
             {
-                Process[] procs = Process.GetProcessesByName("Antigravity");
-                for (int i = 0; i < procs.Length; i++)
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings", false))
                 {
-                    try
+                    if (key != null)
                     {
-                        if (procs[i].MainWindowHandle != IntPtr.Zero)
+                        object enObj = key.GetValue("ProxyEnable");
+                        int enabled = enObj != null ? Convert.ToInt32(enObj) : 0;
+                        string srv = key.GetValue("ProxyServer") as string;
+                        if (enabled == 1 && !string.IsNullOrEmpty(srv))
                         {
-                            procs[i].CloseMainWindow();
+                            string normalized = NormalizeProxyUrl(srv);
+                            bool isLoopback;
+                            if (!string.IsNullOrEmpty(normalized) && IsLocalProxyReachable(normalized, out isLoopback))
+                            {
+                                return normalized;
+                            }
                         }
-                    }
-                    catch { }
-                    finally
-                    {
-                        try { procs[i].Dispose(); } catch { }
                     }
                 }
             }
             catch { }
 
-            DateTime deadline = DateTime.UtcNow.AddMilliseconds(waitMs > 0 ? waitMs : 8000);
+            try
+            {
+                using (RegistryKey envKey = Registry.CurrentUser.OpenSubKey("Environment", false))
+                {
+                    if (envKey != null)
+                    {
+                        string[] names = new string[] { "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "grpc_proxy" };
+                        for (int i = 0; i < names.Length; i++)
+                        {
+                            string raw = envKey.GetValue(names[i]) as string;
+                            if (string.IsNullOrEmpty(raw)) continue;
+                            string normalized = NormalizeProxyUrl(raw);
+                            bool isLoopback;
+                            if (!string.IsNullOrEmpty(normalized) && IsLocalProxyReachable(normalized, out isLoopback))
+                            {
+                                return normalized;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            return "";
+        }
+
+        private static void RemoveEnvKeyCaseInsensitive(System.Collections.Specialized.StringDictionary env, string targetKey)
+        {
+            List<string> matches = new List<string>();
+            foreach (System.Collections.DictionaryEntry de in env)
+            {
+                string k = Convert.ToString(de.Key);
+                if (string.Equals(k, targetKey, StringComparison.OrdinalIgnoreCase)) matches.Add(k);
+            }
+            for (int i = 0; i < matches.Count; i++)
+            {
+                try { env.Remove(matches[i]); } catch { }
+            }
+        }
+
+        private static void SyncSystemProxyToStartInfo(ProcessStartInfo psi)
+        {
+            if (psi == null) return;
+            try
+            {
+                string[] proxyKeys = new string[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "grpc_proxy" };
+                string liveProxy = ReadLiveWindowsProxyUrl();
+                if (!string.IsNullOrEmpty(liveProxy))
+                {
+                    for (int i = 0; i < proxyKeys.Length; i++)
+                    {
+                        RemoveEnvKeyCaseInsensitive(psi.EnvironmentVariables, proxyKeys[i]);
+                        psi.EnvironmentVariables[proxyKeys[i]] = liveProxy;
+                    }
+                    RemoveEnvKeyCaseInsensitive(psi.EnvironmentVariables, "NO_PROXY");
+                    RemoveEnvKeyCaseInsensitive(psi.EnvironmentVariables, "no_grpc_proxy");
+                    psi.EnvironmentVariables["NO_PROXY"] = "localhost,127.0.0.1,::1";
+                    psi.EnvironmentVariables["no_grpc_proxy"] = "localhost,127.0.0.1,::1";
+                    psi.EnvironmentVariables["NODE_USE_ENV_PROXY"] = "1";
+                    if ((psi.Arguments ?? "").IndexOf("--proxy-server", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        psi.Arguments = (psi.Arguments ?? "") + " --proxy-server=\"" + liveProxy + "\" --proxy-bypass-list=\"localhost;127.0.0.1;[::1]\"";
+                    }
+                    return;
+                }
+
+                // 若当前没有启用的有效系统代理，但继承的代理变量指向已关闭的本地死端口，清理掉避免阻断直连
+                for (int i = 0; i < proxyKeys.Length; i++)
+                {
+                    string curVal = "";
+                    foreach (System.Collections.DictionaryEntry de in psi.EnvironmentVariables)
+                    {
+                        if (string.Equals(Convert.ToString(de.Key), proxyKeys[i], StringComparison.OrdinalIgnoreCase))
+                        {
+                            curVal = Convert.ToString(de.Value) ?? "";
+                            break;
+                        }
+                    }
+                    if (string.IsNullOrEmpty(curVal)) continue;
+                    bool isLoopback;
+                    bool reachable = IsLocalProxyReachable(NormalizeProxyUrl(curVal), out isLoopback);
+                    if (isLoopback && !reachable)
+                    {
+                        RemoveEnvKeyCaseInsensitive(psi.EnvironmentVariables, proxyKeys[i]);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void CleanupOrphanSidecarsAndLanguageServers()
+        {
+            try
+            {
+                // 先按整棵进程树终结 Antigravity 所属 language_server.exe（连带 cmd/agy-node/sidecar/mcp 一起清干净）
+                List<int> lsPids = GetAntigravityLanguageServerPids();
+                for (int i = 0; i < lsPids.Count; i++)
+                {
+                    KillProcessTree(lsPids[i]);
+                }
+            }
+            catch { }
+
+            try
+            {
+                // 若仍有无主 Electron/sidecar Antigravity.exe 残留（主进程已退出），一并清理
+                if (GetAntigravityProcessIdsInternal(false).Count == 0)
+                {
+                    List<int> allPids = GetAntigravityProcessIdsInternal(true);
+                    for (int i = 0; i < allPids.Count; i++)
+                    {
+                        KillProcessTree(allPids[i]);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static bool CloseAntigravityGracefully(int waitMs, bool forceKillOnTimeout)
+        {
+            // 1. 优先尝试通过 CDP Browser.close 触发 Electron 原生 app.quit（可绕过托盘驻留并优雅关闭 language_server 进程树）
+            TryCloseBrowserViaCdp(1200);
+
+            // 2. 同时给可见主窗发 CloseMainWindow 作为常规退出信号
+            try
+            {
+                List<int> guiPids = GetAntigravityProcessIdsInternal(false);
+                for (int i = 0; i < guiPids.Count; i++)
+                {
+                    try
+                    {
+                        using (Process p = Process.GetProcessById(guiPids[i]))
+                        {
+                            if (!p.HasExited && p.MainWindowHandle != IntPtr.Zero)
+                            {
+                                p.CloseMainWindow();
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+
+            int effectiveWaitMs = waitMs > 0 ? waitMs : 4500;
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(effectiveWaitMs);
             while (DateTime.UtcNow < deadline)
             {
-                if (GetAntigravityProcessIds().Count == 0) break;
-                Thread.Sleep(250);
+                if (GetAntigravityProcessIdsInternal(false).Count == 0) break;
+                Thread.Sleep(200);
             }
-            if (GetAntigravityProcessIds().Count > 0)
+
+            if (GetAntigravityProcessIdsInternal(false).Count > 0)
             {
-                return false;
+                if (!forceKillOnTimeout)
+                {
+                    // 若调用方要求温和关闭，仅当主窗口已无响应或只剩无窗口僵尸进程时才允许强杀恢复
+                    bool hasVis;
+                    bool anyHung;
+                    double ageSec;
+                    InspectAntigravityHealth(out hasVis, out anyHung, out ageSec);
+                    if (hasVis && !anyHung) return false;
+                }
+
+                // 3. 严格先杀 language_server 整棵进程树（防止其 watchdog 在主进程死后重拉 sidecar 或锁文件）
+                List<int> lsPids = GetAntigravityLanguageServerPids();
+                for (int i = 0; i < lsPids.Count; i++)
+                {
+                    KillProcessTree(lsPids[i]);
+                }
+
+                // 4. 再按进程树终结所有 Antigravity.exe（含主进程、渲染器与任何残余 sidecar）
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    List<int> rest = GetAntigravityProcessIdsInternal(true);
+                    if (rest.Count == 0) break;
+                    for (int i = 0; i < rest.Count; i++)
+                    {
+                        KillProcessTree(rest[i]);
+                    }
+                    DateTime killDeadline = DateTime.UtcNow.AddMilliseconds(2500);
+                    while (DateTime.UtcNow < killDeadline)
+                    {
+                        if (GetAntigravityProcessIdsInternal(true).Count == 0) break;
+                        Thread.Sleep(150);
+                    }
+                }
+                if (GetAntigravityProcessIdsInternal(false).Count > 0) return false;
             }
+
+            // 5. 彻底清扫任何残留的 language_server 进程树与孤儿 sidecar
+            CleanupOrphanSidecarsAndLanguageServers();
+            DateTime cleanDeadline = DateTime.UtcNow.AddMilliseconds(2000);
+            while (DateTime.UtcNow < cleanDeadline)
+            {
+                if (GetAntigravityProcessIdsInternal(true).Count == 0 && GetAntigravityLanguageServerPids().Count == 0) break;
+                Thread.Sleep(150);
+            }
+
             RemoveStalePortFile();
+            RemoveStaleLockFileIfNoHost();
+            Thread.Sleep(350);
+            return GetAntigravityProcessIdsInternal(false).Count == 0;
+        }
+
+        public static bool RelaunchAntigravityWithCdp(string exePath, int port, int waitMs)
+        {
+            string target = !string.IsNullOrEmpty(exePath) ? exePath : FindAntigravityExePath();
+            if (string.IsNullOrEmpty(target) || !File.Exists(target)) return false;
+            if (!CloseAntigravityGracefully(waitMs, false)) return false;
             return LaunchAntigravityWithCdp(target, port);
         }
 
@@ -1231,12 +1731,31 @@ namespace AgyClaudeStyle
                     List<CdpPageInfo> pages = await ListPagesAsync(port.Value).ConfigureAwait(false);
                     if (pages != null && pages.Count > 0)
                     {
-                        ActivateAntigravityWindow();
-                        result.Ok = true;
-                        result.Action = "already-cdp";
-                        result.Port = port.Value;
-                        result.Message = "Antigravity 已在 CDP 调试模式运行 (端口 " + port.Value + ")";
-                        return result;
+                        bool hasVisWin;
+                        bool anyHungWin;
+                        double ageSec;
+                        InspectAntigravityHealth(out hasVisWin, out anyHungWin, out ageSec);
+                        if (!anyHungWin)
+                        {
+                            ActivateAntigravityWindow();
+                            result.Ok = true;
+                            result.Action = "already-cdp";
+                            result.Port = port.Value;
+                            result.Message = "Antigravity 已在 CDP 调试模式运行 (端口 " + port.Value + ")";
+                            return result;
+                        }
+                        if (allowRelaunch)
+                        {
+                            bool recovered = CloseAntigravityGracefully(2500, true) && LaunchAntigravityWithCdp(exePath, 0);
+                            if (recovered)
+                            {
+                                result.Ok = true;
+                                result.Action = "relaunched";
+                                result.Port = null;
+                                result.Message = "检测到 Antigravity 窗口卡死无响应，已自动清理进程树并重启";
+                                return result;
+                            }
+                        }
                     }
                 }
                 catch { }
@@ -1245,24 +1764,50 @@ namespace AgyClaudeStyle
             List<int> pids = GetAntigravityProcessIds();
             if (pids.Count > 0)
             {
+                bool hasVisWin;
+                bool anyHungWin;
+                double ageSec;
+                InspectAntigravityHealth(out hasVisWin, out anyHungWin, out ageSec);
+
                 if (HasAntigravityCdpFlag())
                 {
-                    ActivateAntigravityWindow();
-                    result.Ok = true;
-                    result.Action = "waiting-cdp";
-                    result.Port = null;
-                    result.Message = "检测到 Antigravity 已携带 --remote-debugging-port 参数，正在等待调试端口就绪...";
-                    return result;
+                    // 仅当实例刚启动 (<12s) 且未检测到卡死时等待 CDP；若超过 12s 仍无 CDP 或已卡死/无窗口僵尸，自动清场重启，避免“重启也打不开”
+                    bool looksStuck = anyHungWin || (!hasVisWin && ageSec >= 8.0) || ageSec >= 12.0;
+                    if (!looksStuck)
+                    {
+                        ActivateAntigravityWindow();
+                        result.Ok = true;
+                        result.Action = "waiting-cdp";
+                        result.Port = null;
+                        result.Message = "检测到 Antigravity 已携带 --remote-debugging-port 参数，正在等待调试端口就绪...";
+                        return result;
+                    }
+                    if (allowRelaunch)
+                    {
+                        bool recovered = CloseAntigravityGracefully(2500, true) && LaunchAntigravityWithCdp(exePath, 0);
+                        if (recovered)
+                        {
+                            result.Ok = true;
+                            result.Action = "relaunched";
+                            result.Port = null;
+                            result.Message = "检测到旧 Antigravity 实例僵死/无响应，已自动清理并重新启动";
+                            return result;
+                        }
+                    }
                 }
                 if (allowRelaunch)
                 {
-                    bool relaunched = RelaunchAntigravityWithCdp(exePath, 0, waitMs);
+                    bool forceIfStuck = anyHungWin || !hasVisWin;
+                    bool relaunched = CloseAntigravityGracefully(forceIfStuck ? 2500 : waitMs, forceIfStuck)
+                        && LaunchAntigravityWithCdp(exePath, 0);
                     if (relaunched)
                     {
                         result.Ok = true;
                         result.Action = "relaunched";
                         result.Port = null;
-                        result.Message = "已温和重启 Antigravity 并启用 --remote-debugging-port=0";
+                        result.Message = forceIfStuck
+                            ? "检测到旧 Antigravity 进程异常残留，已清理并重启启用 --remote-debugging-port=0"
+                            : "已温和重启 Antigravity 并启用 --remote-debugging-port=0";
                     }
                     else
                     {

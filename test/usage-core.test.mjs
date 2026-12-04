@@ -1135,3 +1135,46 @@ test('analyzeActiveConversation clears TimerCondition-bound schedule timers and 
   assert.equal(r2.pendingBgTasks, 0);
   assert.equal(r2.isRunning, false);
 });
+
+test('analyzeActiveConversation marks in-progress thinking turns and filters 0-token startup stubs', () => {
+  const traj = {
+    steps: [
+      { status: 3, metadata: { createdAt: '2026-11-23T05:00:00Z' }, step: { case: 'userInput', value: { query: 'Turn 1' } } },
+      { status: 3, metadata: { createdAt: '2026-11-23T05:00:05Z' }, step: { case: 'plannerResponse', value: { response: 'Done 1' } } },
+      { status: 3, metadata: { createdAt: '2026-11-23T05:01:00Z' }, step: { case: 'userInput', value: { query: 'Turn 2' } } },
+      { status: 2, metadata: { createdAt: '2026-11-23T05:01:02Z' }, step: { case: 'plannerResponse', value: { thinking: 'thinking...' } } },
+    ],
+    generatorMetadata: [
+      {
+        stepIndices: [1],
+        metadata: {
+          value: {
+            modelDisplayName: 'Gemini 4 Neon',
+            usage: { inputTokens: 1000, cacheReadTokens: 0, outputTokens: 200, responseOutputTokens: 200 },
+            chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000, estimatedTokensUsed: 1200 } },
+          },
+        },
+      },
+      {
+        stepIndices: [3],
+        metadata: {
+          value: {
+            modelDisplayName: 'Gemini 4 Neon',
+            usage: {},
+            chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000, estimatedTokensUsed: 1400 } },
+          },
+        },
+      },
+    ],
+  };
+  const info = usageCore.analyzeActiveConversation(traj, { cascadeId: 'inprog-1' });
+  assert.equal(info.calls, 1, '0-token startup placeholder must not count as completed call');
+  assert.equal(info.turnDetails.length, 1);
+  assert.equal(info.turnDetails[0].inProgress, false);
+  assert.ok(info.liveTokens > 0, 'in-progress thinking should contribute liveTokens');
+  assert.equal(
+    info.contextUsed,
+    1400 + usageCore.estimateTextTokens('Turn 2').tokens,
+    'chatStartMetadata should still update live context window usage'
+  );
+});

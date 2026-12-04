@@ -78,6 +78,8 @@ namespace AgyClaudeStyle.Watcher
         public float Friction = 2.5f;
         public bool DragSpring = true;
         public bool CeilingBounce = true;
+        public bool ThrowTilt = true;
+        public bool CollisionAnim = true;
         public bool AutoCheckUpdates = true;
         public string LastUpdateCheckDate = "";
         public int? SavedX = null;
@@ -91,6 +93,8 @@ namespace AgyClaudeStyle.Watcher
             Friction = 2.5f;
             DragSpring = true;
             CeilingBounce = true;
+            ThrowTilt = true;
+            CollisionAnim = true;
         }
 
         public static DesktopPetPrefs Load(string baseDir)
@@ -162,6 +166,8 @@ namespace AgyClaudeStyle.Watcher
                 }
                 if (raw.ContainsKey("dragSpring")) prefs.DragSpring = !Equals(raw["dragSpring"], false);
                 if (raw.ContainsKey("ceilingBounce")) prefs.CeilingBounce = !Equals(raw["ceilingBounce"], false);
+                if (raw.ContainsKey("throwTilt")) prefs.ThrowTilt = !Equals(raw["throwTilt"], false);
+                if (raw.ContainsKey("collisionAnim")) prefs.CollisionAnim = !Equals(raw["collisionAnim"], false);
                 if (raw.ContainsKey("autoCheckUpdates")) prefs.AutoCheckUpdates = !Equals(raw["autoCheckUpdates"], false);
                 if (raw.ContainsKey("lastUpdateCheckDate") && raw["lastUpdateCheckDate"] != null)
                 {
@@ -201,6 +207,8 @@ namespace AgyClaudeStyle.Watcher
                 obj["friction"] = Math.Round(Friction, 2);
                 obj["dragSpring"] = DragSpring;
                 obj["ceilingBounce"] = CeilingBounce;
+                obj["throwTilt"] = ThrowTilt;
+                obj["collisionAnim"] = CollisionAnim;
                 obj["autoCheckUpdates"] = AutoCheckUpdates;
                 obj["lastUpdateCheckDate"] = LastUpdateCheckDate ?? "";
                 if (SavedX.HasValue) obj["savedX"] = SavedX.Value;
@@ -220,9 +228,15 @@ namespace AgyClaudeStyle.Watcher
         public const int WS_EX_LAYERED = 0x00080000;
         public const int WS_EX_NOACTIVATE = 0x08000000;
         public const int WS_EX_NOREDIRECTIONBITMAP = 0x00200000;
+        public const uint LWA_COLORKEY = 0x00000001;
         public const uint LWA_ALPHA = 0x00000002;
+        public const uint COLORKEY_TRANSPARENT = 0x00010001; // RGB(1, 0, 1)
 
         public const int WM_MOUSEACTIVATE = 0x0021;
+        public const int WM_NCHITTEST = 0x0084;
+        public const int WM_ACTIVATE = 0x0006;
+        public const int WA_INACTIVE = 0;
+        public const int HTTRANSPARENT = -1;
         public const int MA_NOACTIVATE = 3;
 
         public static readonly IntPtr HWND_TOP = IntPtr.Zero;
@@ -232,6 +246,7 @@ namespace AgyClaudeStyle.Watcher
         public const uint SWP_NOMOVE = 0x0002;
         public const uint SWP_NOZORDER = 0x0004;
         public const uint SWP_NOACTIVATE = 0x0010;
+        public const uint SWP_FRAMECHANGED = 0x0020;
         public const uint SWP_SHOWWINDOW = 0x0040;
         public const uint SWP_NOOWNERZORDER = 0x0200;
         public const uint SWP_NOSENDCHANGING = 0x0400;
@@ -359,15 +374,120 @@ namespace AgyClaudeStyle.Watcher
         [DllImport("user32.dll")]
         public static extern short GetAsyncKeyState(int vKey);
 
-        public static void ApplyClickThrough(IntPtr hwnd, bool clickThrough)
+        public const uint TH32CS_SNAPPROCESS = 0x00000002;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct PROCESSENTRY32
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+        [DllImport("kernel32.dll", EntryPoint = "Process32FirstW", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool Process32First(IntPtr hSnapshot, ref PROCESSENTRY32 lppe);
+
+        [DllImport("kernel32.dll", EntryPoint = "Process32NextW", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool Process32Next(IntPtr hSnapshot, ref PROCESSENTRY32 lppe);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr hObject);
+
+        public static HashSet<uint> GetChildWebView2Pids(uint rootPid)
+        {
+            HashSet<uint> result = new HashSet<uint>();
+            if (rootPid == 0) return result;
+            IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snap == IntPtr.Zero || snap == new IntPtr(-1)) return result;
+            try
+            {
+                List<Tuple<uint, uint, string>> all = new List<Tuple<uint, uint, string>>(256);
+                PROCESSENTRY32 pe = new PROCESSENTRY32();
+                pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32));
+                if (Process32First(snap, ref pe))
+                {
+                    do
+                    {
+                        all.Add(Tuple.Create(pe.th32ProcessID, pe.th32ParentProcessID, pe.szExeFile ?? ""));
+                    }
+                    while (Process32Next(snap, ref pe));
+                }
+
+                HashSet<uint> tree = new HashSet<uint>();
+                tree.Add(rootPid);
+                bool added = true;
+                while (added)
+                {
+                    added = false;
+                    for (int i = 0; i < all.Count; i++)
+                    {
+                        uint pid = all[i].Item1;
+                        uint ppid = all[i].Item2;
+                        if (tree.Contains(ppid) && !tree.Contains(pid))
+                        {
+                            tree.Add(pid);
+                            added = true;
+                        }
+                    }
+                }
+
+                for (int i = 0; i < all.Count; i++)
+                {
+                    uint pid = all[i].Item1;
+                    if (pid == rootPid || !tree.Contains(pid)) continue;
+                    if (string.Equals(all[i].Item3, "msedgewebview2.exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        result.Add(pid);
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                try { CloseHandle(snap); } catch { }
+            }
+            return result;
+        }
+
+        public static bool EnsureGhostWindowClickThrough(IntPtr hwnd, out int beforeEx, out int afterEx)
+        {
+            beforeEx = 0;
+            afterEx = 0;
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return false;
+            const int required = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            beforeEx = GetWindowLong(hwnd, GWL_EXSTYLE);
+            if ((beforeEx & required) == required)
+            {
+                afterEx = beforeEx;
+                return false;
+            }
+            int next = beforeEx | required;
+            SetWindowLong(hwnd, GWL_EXSTYLE, next);
+            SetWindowPos(
+                hwnd,
+                IntPtr.Zero,
+                0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            afterEx = GetWindowLong(hwnd, GWL_EXSTYLE);
+            return true;
+        }
+
+        public static void ApplyLayeredClickThrough(IntPtr hwnd, bool clickThrough)
         {
             if (hwnd == IntPtr.Zero) return;
-            // IMPORTANT: Never add WS_EX_LAYERED onto a WS_EX_NOREDIRECTIONBITMAP DirectComposition window,
-            // or DWM treats its layered alpha as 0 and turns the entire WebView2 visual invisible!
-            // Blank-area click-through is handled natively by Form.Region cutout (ApplyWindowRegionFromHits).
             int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
-            int next = clickThrough ? (ex | WS_EX_TRANSPARENT) : (ex & ~WS_EX_TRANSPARENT);
-            next &= ~WS_EX_LAYERED;
+            int next = clickThrough ? (ex | WS_EX_LAYERED | WS_EX_TRANSPARENT) : ((ex | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT);
             if (next != ex)
             {
                 SetWindowLong(hwnd, GWL_EXSTYLE, next);
@@ -379,7 +499,6 @@ namespace AgyClaudeStyle.Watcher
             if (hwnd == IntPtr.Zero) return;
             int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
             int next = noActivate ? (ex | WS_EX_NOACTIVATE) : (ex & ~WS_EX_NOACTIVATE);
-            next &= ~WS_EX_LAYERED;
             if (next != ex)
             {
                 SetWindowLong(hwnd, GWL_EXSTYLE, next);
@@ -531,6 +650,33 @@ namespace AgyClaudeStyle.Watcher
                 catch { }
             }
             return GetForegroundWindow() == target;
+        }
+
+        // 轻量激活弹出菜单窗口（绝不发送 Alt 键，避免菜单把 Alt 识别为取消键而闪退）
+        public static bool TryActivateMenuWindow(IntPtr menuHwnd)
+        {
+            if (menuHwnd == IntPtr.Zero || !IsWindow(menuHwnd)) return false;
+            try { AllowSetForegroundWindow(ASFW_ANY); } catch { }
+            IntPtr fg = GetForegroundWindow();
+            if (fg == menuHwnd) return true;
+            uint curTid = GetCurrentThreadId();
+            uint ignoredPid;
+            uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out ignoredPid) : 0;
+            bool attachedFg = false;
+            try
+            {
+                if (fgTid != 0 && fgTid != curTid)
+                {
+                    attachedFg = AttachThreadInput(curTid, fgTid, true);
+                }
+                SetForegroundWindow(menuHwnd);
+            }
+            catch { }
+            finally
+            {
+                if (attachedFg) AttachThreadInput(curTid, fgTid, false);
+            }
+            return GetForegroundWindow() == menuHwnd;
         }
 
         public static void BringAntigravityToFront(string preferredTitle = null, string taskTitle = null)
@@ -1190,9 +1336,364 @@ namespace AgyClaudeStyle.Watcher
 
     internal sealed class WebViewPetForm : Form
     {
+        private sealed class PetHitOverlayForm : Form
+        {
+            public PetHitOverlayForm()
+            {
+                FormBorderStyle = FormBorderStyle.None;
+                ShowInTaskbar = false;
+                StartPosition = FormStartPosition.Manual;
+                // Mid-gray at alpha=1/255 rounds to 0 delta on both pure white and pure black: mathematically invisible, yet 100% Win32 hit-testable.
+                BackColor = Color.FromArgb(128, 128, 128);
+            }
+
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    CreateParams cp = base.CreateParams;
+                    cp.ExStyle |= NativePetWin32.WS_EX_LAYERED
+                                | NativePetWin32.WS_EX_TOOLWINDOW
+                                | NativePetWin32.WS_EX_TOPMOST
+                                | NativePetWin32.WS_EX_NOACTIVATE
+                                | NativePetWin32.WS_EX_TRANSPARENT;
+                    return cp;
+                }
+            }
+
+            protected override bool ShowWithoutActivation { get { return true; } }
+
+            protected override void OnHandleCreated(EventArgs e)
+            {
+                base.OnHandleCreated(e);
+                NativePetWin32.SetLayeredWindowAttributes(Handle, 0, 1, NativePetWin32.LWA_ALPHA);
+                try
+                {
+                    Region prev = Region;
+                    Region = new Region(Rectangle.Empty);
+                    if (prev != null) prev.Dispose();
+                }
+                catch { }
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == NativePetWin32.WM_MOUSEACTIVATE)
+                {
+                    m.Result = (IntPtr)NativePetWin32.MA_NOACTIVATE;
+                    return;
+                }
+                base.WndProc(ref m);
+            }
+        }
+
+        private sealed class AccountMenuItemData
+        {
+            public string Email = "";
+            public string TierBadge = "";
+            public bool HasSnapshot = false;
+            public bool Priority = false;
+            public bool IsActive = false;
+            public double? FiveHourPct = null;
+            public double? MinFiveHourPct = null;
+            public string FiveHourResetText = "";
+            public double? WeeklyPct = null;
+            public string WeeklyResetText = "";
+            public double? Gemini5hPct = null;
+            public string Gemini5hResetText = "";
+            public double? GeminiWeeklyPct = null;
+            public string GeminiWeeklyResetText = "";
+            public double? Claude5hPct = null;
+            public string Claude5hResetText = "";
+            public double? ClaudeWeeklyPct = null;
+            public string ClaudeWeeklyResetText = "";
+            public string UpdatedAgeText = "";
+            public string SourceLabel = "";
+            public bool IsStale = false;
+            public double? AvailableCredits = null;
+            public float Dpi = 1.0f;
+        }
+
+        private sealed class AccountMenuRenderer : ToolStripProfessionalRenderer
+        {
+            private static System.Drawing.Drawing2D.GraphicsPath RoundedRect(RectangleF r, float radius)
+            {
+                System.Drawing.Drawing2D.GraphicsPath path = new System.Drawing.Drawing2D.GraphicsPath();
+                float d = Math.Min(radius * 2f, Math.Min(r.Width, r.Height));
+                if (d <= 0.5f) { path.AddRectangle(r); return path; }
+                path.AddArc(r.X, r.Y, d, d, 180, 90);
+                path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+                path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+                path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+                path.CloseFigure();
+                return path;
+            }
+
+            private static float DrawFilledPill(Graphics g, string text, Font font, Color bg, Color fg, float x, float y, float padX, float padY, float radius)
+            {
+                SizeF sz = g.MeasureString(text, font, 1000, StringFormat.GenericTypographic);
+                float w = (float)Math.Ceiling(sz.Width) + padX * 2f + 1f;
+                float h = (float)Math.Ceiling(sz.Height) + padY * 2f;
+                RectangleF rect = new RectangleF(x, y, w, h);
+                using (System.Drawing.Drawing2D.GraphicsPath gp = RoundedRect(rect, radius))
+                using (SolidBrush br = new SolidBrush(bg))
+                {
+                    g.FillPath(br, gp);
+                }
+                using (SolidBrush tb = new SolidBrush(fg))
+                {
+                    g.DrawString(text, font, tb, x + padX, y + padY - 0.5f, StringFormat.GenericTypographic);
+                }
+                return w;
+            }
+
+            protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+            {
+                AccountMenuItemData data = e.Item != null ? e.Item.Tag as AccountMenuItemData : null;
+                if (data == null)
+                {
+                    base.OnRenderMenuItemBackground(e);
+                    return;
+                }
+                Graphics g = e.Graphics;
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                float dpi = Math.Max(1.0f, data.Dpi);
+
+                // 铺满白底，彻底盖住 WinForms 子菜单左侧默认的灰色 ImageMargin 竖条
+                using (SolidBrush outerBr = new SolidBrush(Color.White))
+                {
+                    g.FillRectangle(outerBr, 0, 0, e.Item.Width, e.Item.Height);
+                }
+
+                RectangleF rc = new RectangleF(6f * dpi, 3f * dpi, Math.Max(40f, e.Item.Width - 12f * dpi), Math.Max(20f, e.Item.Height - 6f * dpi));
+                Color bg;
+                Color border;
+                float borderW = 1f;
+                if (e.Item.Selected)
+                {
+                    bg = Color.FromArgb(238, 242, 255);
+                    border = Color.FromArgb(129, 140, 248);
+                    borderW = 1.2f;
+                }
+                else if (data.IsActive)
+                {
+                    bg = Color.FromArgb(224, 242, 254);
+                    border = Color.FromArgb(56, 189, 248);
+                    borderW = 1.2f;
+                }
+                else if (!data.HasSnapshot)
+                {
+                    bg = Color.FromArgb(255, 251, 235);
+                    border = Color.FromArgb(253, 230, 138);
+                }
+                else
+                {
+                    bg = Color.FromArgb(248, 250, 252);
+                    border = Color.FromArgb(226, 232, 240);
+                }
+
+                using (System.Drawing.Drawing2D.GraphicsPath gp = RoundedRect(rc, 7f * dpi))
+                using (SolidBrush br = new SolidBrush(bg))
+                using (Pen pen = new Pen(border, borderW))
+                {
+                    g.FillPath(br, gp);
+                    g.DrawPath(pen, gp);
+                }
+
+                if (data.IsActive)
+                {
+                    RectangleF barRect = new RectangleF(rc.Left + 2f * dpi, rc.Top + 6f * dpi, Math.Max(3f, 3.2f * dpi), Math.Max(10f, rc.Height - 12f * dpi));
+                    using (System.Drawing.Drawing2D.GraphicsPath barPath = RoundedRect(barRect, 2f * dpi))
+                    using (SolidBrush accent = new SolidBrush(Color.FromArgb(2, 132, 199)))
+                    {
+                        g.FillPath(accent, barPath);
+                    }
+                }
+
+                float x = rc.Left + 11f * dpi;
+                float y1 = rc.Top + 5.5f * dpi;
+                float dotSz = 10f * dpi;
+                if (data.IsActive)
+                {
+                    using (SolidBrush br = new SolidBrush(Color.FromArgb(2, 132, 199)))
+                        g.FillEllipse(br, x, y1 + 2.5f * dpi, dotSz, dotSz);
+                    using (Pen pen = new Pen(Color.White, 1.6f * dpi))
+                    {
+                        g.DrawLine(pen, x + 2.4f * dpi, y1 + 7.5f * dpi, x + 4.3f * dpi, y1 + 9.5f * dpi);
+                        g.DrawLine(pen, x + 4.3f * dpi, y1 + 9.5f * dpi, x + 7.8f * dpi, y1 + 5.3f * dpi);
+                    }
+                }
+                else if (data.HasSnapshot)
+                {
+                    using (SolidBrush br = new SolidBrush(Color.FromArgb(22, 163, 74)))
+                        g.FillEllipse(br, x + 1f * dpi, y1 + 3.5f * dpi, 8f * dpi, 8f * dpi);
+                }
+                else
+                {
+                    using (Pen pen = new Pen(Color.FromArgb(217, 119, 6), 1.6f * dpi))
+                        g.DrawEllipse(pen, x + 1f * dpi, y1 + 3.5f * dpi, 8f * dpi, 8f * dpi);
+                }
+                x += 16f * dpi;
+
+                using (Font emailFont = new Font("Microsoft YaHei UI", 9f, data.IsActive ? FontStyle.Bold : FontStyle.Regular))
+                using (Font badgeFont = new Font("Microsoft YaHei UI", 7.2f, FontStyle.Bold))
+                using (Font subFont = new Font("Microsoft YaHei UI", 8f, FontStyle.Regular))
+                {
+                    Color emailCol = data.IsActive ? Color.FromArgb(15, 23, 42) : (data.HasSnapshot ? Color.FromArgb(30, 41, 59) : Color.FromArgb(71, 85, 105));
+                    using (SolidBrush eb = new SolidBrush(emailCol))
+                    {
+                        g.DrawString(data.Email, emailFont, eb, x, y1, StringFormat.GenericTypographic);
+                    }
+                    SizeF emailSz = g.MeasureString(data.Email, emailFont, 1000, StringFormat.GenericTypographic);
+                    float bx = x + emailSz.Width + 8f * dpi;
+                    float by = y1 + 0.5f * dpi;
+
+                    if (!string.IsNullOrEmpty(data.TierBadge))
+                    {
+                        Color tBg = Color.FromArgb(100, 116, 139);
+                        if (data.TierBadge == "ULTRA") tBg = Color.FromArgb(124, 58, 237);
+                        else if (data.TierBadge == "PRO") tBg = Color.FromArgb(37, 99, 235);
+                        else if (data.TierBadge == "TEAM") tBg = Color.FromArgb(13, 148, 136);
+                        float w = DrawFilledPill(g, data.TierBadge, badgeFont, tBg, Color.White, bx, by, 5.5f * dpi, 1.8f * dpi, 5f * dpi);
+                        bx += w + 5f * dpi;
+                    }
+
+                    if (data.Priority)
+                    {
+                        float wp = DrawFilledPill(g, "★ 优先", badgeFont, Color.FromArgb(202, 138, 4), Color.White, bx, by, 5.5f * dpi, 1.8f * dpi, 5f * dpi);
+                        bx += wp + 5f * dpi;
+                    }
+
+                    if (data.IsActive)
+                    {
+                        float w1 = DrawFilledPill(g, "当前", badgeFont, Color.FromArgb(2, 132, 199), Color.White, bx, by, 5.5f * dpi, 1.8f * dpi, 5f * dpi);
+                        bx += w1 + 5f * dpi;
+                    }
+                    if (data.HasSnapshot)
+                    {
+                        float ws = DrawFilledPill(g, "已存快照", badgeFont, Color.FromArgb(22, 163, 74), Color.White, bx, by, 5.5f * dpi, 1.8f * dpi, 5f * dpi);
+                        bx += ws + 5f * dpi;
+                    }
+                    else
+                    {
+                        float wu = DrawFilledPill(g, "未存快照 · 点此登录", badgeFont, Color.FromArgb(217, 119, 6), Color.White, bx, by, 5.5f * dpi, 1.8f * dpi, 5f * dpi);
+                        bx += wu + 5f * dpi;
+                    }
+
+                    // 右上角紧凑显示来源与更新时间（如 实测·刚刚 / Cockpit·1分前）
+                    if (!string.IsNullOrEmpty(data.UpdatedAgeText))
+                    {
+                        string metaText = !string.IsNullOrEmpty(data.SourceLabel)
+                            ? (data.SourceLabel + "·" + data.UpdatedAgeText)
+                            : data.UpdatedAgeText;
+                        SizeF metaSz = g.MeasureString(metaText, badgeFont, 300, StringFormat.GenericTypographic);
+                        float mx = rc.Right - metaSz.Width - 10f * dpi;
+                        if (mx > bx + 4f * dpi)
+                        {
+                            Color metaCol = data.IsStale ? Color.FromArgb(217, 119, 6) : Color.FromArgb(100, 116, 139);
+                            using (SolidBrush mb = new SolidBrush(metaCol))
+                            {
+                                g.DrawString(metaText, badgeFont, mb, mx, y1 + 2f * dpi, StringFormat.GenericTypographic);
+                            }
+                        }
+                    }
+
+                    bool hasGemRow = data.Gemini5hPct.HasValue || data.GeminiWeeklyPct.HasValue;
+                    bool hasClRow = data.Claude5hPct.HasValue || data.ClaudeWeeklyPct.HasValue;
+                    float y2 = rc.Top + 25f * dpi;
+                    if (hasGemRow || hasClRow)
+                    {
+                        float rowY = y2;
+                        if (hasGemRow)
+                        {
+                            DrawPoolQuotaRow(g, "Gem", Color.FromArgb(37, 99, 235), data.Gemini5hPct, data.Gemini5hResetText, data.GeminiWeeklyPct, data.GeminiWeeklyResetText, x, rowY, dpi, badgeFont, subFont);
+                            rowY += 18f * dpi;
+                        }
+                        if (hasClRow)
+                        {
+                            DrawPoolQuotaRow(g, "C/G", Color.FromArgb(124, 58, 237), data.Claude5hPct, data.Claude5hResetText, data.ClaudeWeeklyPct, data.ClaudeWeeklyResetText, x, rowY, dpi, badgeFont, subFont);
+                        }
+                    }
+                    else if (data.FiveHourPct.HasValue)
+                    {
+                        DrawPoolQuotaRow(g, "主池", Color.FromArgb(2, 132, 199), data.FiveHourPct, data.FiveHourResetText, data.WeeklyPct, data.WeeklyResetText, x, y2, dpi, badgeFont, subFont);
+                    }
+                    else
+                    {
+                        using (SolidBrush qBr = new SolidBrush(Color.FromArgb(148, 163, 184)))
+                        {
+                            g.DrawString("暂无额度缓存 · 点击「刷新全部账号额度」获取", subFont, qBr, x, y2, StringFormat.GenericTypographic);
+                        }
+                    }
+                }
+            }
+
+            private static void DrawPoolQuotaRow(Graphics g, string tag, Color tagBg, double? p5h, string r5Txt, double? pW, string rWTxt, float x, float y, float dpi, Font badgeFont, Font subFont)
+            {
+                float qx = x;
+                float tagW = DrawFilledPill(g, tag, badgeFont, tagBg, Color.White, qx, y + 0.5f * dpi, 4.5f * dpi, 1.2f * dpi, 4f * dpi);
+                qx += Math.Max(tagW, 30f * dpi) + 6f * dpi;
+
+                double barPct = p5h.HasValue ? p5h.Value : (pW.HasValue ? pW.Value : 0.0);
+                double clamped = Math.Max(0.0, Math.Min(100.0, barPct));
+                double lowWarn = (p5h.HasValue && pW.HasValue) ? Math.Min(p5h.Value, pW.Value) : clamped;
+                float barW = 54f * dpi;
+                float barH = 6.5f * dpi;
+                float barY = y + 4.5f * dpi;
+                Color barCol = lowWarn <= 10.0 ? Color.FromArgb(220, 38, 38) : (lowWarn <= 30.0 ? Color.FromArgb(234, 88, 12) : Color.FromArgb(22, 163, 74));
+                using (System.Drawing.Drawing2D.GraphicsPath bgPath = RoundedRect(new RectangleF(qx, barY, barW, barH), 3.2f * dpi))
+                using (SolidBrush bgBr = new SolidBrush(Color.FromArgb(226, 232, 240)))
+                {
+                    g.FillPath(bgBr, bgPath);
+                }
+                if (clamped > 0.5)
+                {
+                    float fw = Math.Max(barH, (float)(barW * clamped / 100.0));
+                    using (System.Drawing.Drawing2D.GraphicsPath fgPath = RoundedRect(new RectangleF(qx, barY, fw, barH), 3.2f * dpi))
+                    using (SolidBrush fgBr = new SolidBrush(barCol))
+                    {
+                        g.FillPath(fgBr, fgPath);
+                    }
+                }
+                qx += barW + 7f * dpi;
+
+                string s5 = p5h.HasValue
+                    ? string.Format(System.Globalization.CultureInfo.InvariantCulture, "5h {0}%{1}", Math.Round(p5h.Value), string.IsNullOrEmpty(r5Txt) ? "" : "(" + r5Txt + ")")
+                    : "";
+                string sw = pW.HasValue
+                    ? string.Format(System.Globalization.CultureInfo.InvariantCulture, "周 {0}%{1}", Math.Round(pW.Value), string.IsNullOrEmpty(rWTxt) ? "" : "(" + rWTxt + ")")
+                    : "";
+                string txt = (!string.IsNullOrEmpty(s5) && !string.IsNullOrEmpty(sw)) ? (s5 + " · " + sw) : (s5 + sw);
+                using (SolidBrush qBr = new SolidBrush(Color.FromArgb(71, 85, 105)))
+                {
+                    g.DrawString(txt, subFont, qBr, qx, y, StringFormat.GenericTypographic);
+                }
+            }
+
+            protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+            {
+                if (e.Item != null && e.Item.Tag is AccountMenuItemData) return;
+                base.OnRenderItemCheck(e);
+            }
+
+            protected override void OnRenderItemImage(ToolStripItemImageRenderEventArgs e)
+            {
+                if (e.Item != null && e.Item.Tag is AccountMenuItemData) return;
+                base.OnRenderItemImage(e);
+            }
+
+            protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+            {
+                if (e.Item != null && e.Item.Tag is AccountMenuItemData) return;
+                base.OnRenderItemText(e);
+            }
+        }
+
         private readonly string _baseDir;
         private readonly PetAssetServer _server;
         private readonly DesktopPetPrefs _prefs;
+        private PetHitOverlayForm _hitOverlay;
 
         private IDCompositionDevice _dcomp;
         private IDCompositionTarget _dcompTarget;
@@ -1223,6 +1724,8 @@ namespace AgyClaudeStyle.Watcher
         private ToolStripMenuItem _bestScoreMenuItem;
         private ToolStripMenuItem _dragSpringMenuItem;
         private ToolStripMenuItem _ceilingBounceMenuItem;
+        private ToolStripMenuItem _throwTiltMenuItem;
+        private ToolStripMenuItem _collisionAnimMenuItem;
         private ToolStripMenuItem _workAnimMenuItem;
         private ToolStripMenuItem _autoPlayMenuItem;
         private ToolStripMenuItem _fixedMenuItem;
@@ -1231,6 +1734,9 @@ namespace AgyClaudeStyle.Watcher
         private ToolStripMenuItem _taskBubbleMenuItem;
         private ToolStripMenuItem _topMostMenuItem;
         private ToolStripMenuItem _agyFastMenuItem;
+        private ToolStripMenuItem _accountsRootMenuItem;
+        private readonly AccountMenuRenderer _accountMenuRenderer = new AccountMenuRenderer();
+        private double _lastBgCockpitSyncMs = 0;
         private ToolStripMenuItem _sleepMenuItem;
         private ToolStripMenuItem _updateMenuItem;
         private bool _updateChecking = false;
@@ -1242,10 +1748,20 @@ namespace AgyClaudeStyle.Watcher
         private string _latestSha256Url = "";
         private string _latestReleasePageUrl = "https://github.com/Mexix-Collab/agy-pet/releases/latest";
         private bool _isSleeping = false;
-        private int _lastQuotaUsedPct = 20;
+        private int _lastQuotaUsedPct = -1;
         private string _lastQuotaSummary = "";
+        private double _lastQuotaUpdatedMs = 0;
+        private double _lastQuotaBubbleShownMs = 0;
         private bool _menuOpen = false;
-        private bool _isClickThrough = false;
+        private bool _prevMenuLBtn = false;
+        private bool _prevMenuRBtn = false;
+        private bool _prevMenuMBtn = false;
+        private bool _prevMenuEsc = false;
+        private bool _isClickThrough = true;
+        private readonly HashSet<IntPtr> _wv2GhostHwnds = new HashSet<IntPtr>();
+        private int _wv2GhostFastTick = 0;
+        private int _wv2LastNotifiedX = int.MinValue;
+        private int _wv2LastNotifiedY = int.MinValue;
         private bool _inputFocusActive = false;
         private bool _hoveringPet = false;
         private bool _hoveringBubble = false;
@@ -1261,6 +1777,10 @@ namespace AgyClaudeStyle.Watcher
         private const float DragSpringC = 36f;
         private float _fx, _fy, _vx, _vy;
         private float _dragTargetX, _dragTargetY, _dragVx, _dragVy;
+        private float _prevDragTargetX, _smoothDragVx;
+        private float _lastTiltSentDeg = 0f;
+        private double _lastTiltSentMs = 0;
+        private double _lastCollisionImpactMs = 0;
         private bool _dragging = false;
         private bool _lifted = false;
         private bool _slingshotMode = false;
@@ -1319,6 +1839,20 @@ namespace AgyClaudeStyle.Watcher
                     | NativePetWin32.SWP_NOZORDER
                     | NativePetWin32.SWP_NOACTIVATE
                     | NativePetWin32.SWP_NOSENDCHANGING);
+                if (_hitOverlay != null && _hitOverlay.IsHandleCreated && !_hitOverlay.IsDisposed)
+                {
+                    NativePetWin32.SetWindowPos(
+                        _hitOverlay.Handle,
+                        IntPtr.Zero,
+                        ix,
+                        iy,
+                        0,
+                        0,
+                        NativePetWin32.SWP_NOSIZE
+                        | NativePetWin32.SWP_NOZORDER
+                        | NativePetWin32.SWP_NOACTIVATE
+                        | NativePetWin32.SWP_NOSENDCHANGING);
+                }
             }
             else
             {
@@ -1395,10 +1929,74 @@ namespace AgyClaudeStyle.Watcher
 
         private NekoTelemetryState _telemetry = new NekoTelemetryState();
         private bool _userHidden = false;
+        private bool _loginYielding = false;
         private Rectangle _petVisualRect = Rectangle.Empty;
         public Action<bool> OnDesktopVisibilityChanged;
         public Action<string, int, bool> OnTaskDismissed;
         public Action<string, string, string> OnActivateConversation;
+        public Action<string, string> OnAccountAction;
+
+        private void SyncHitOverlayBounds()
+        {
+            if (_hitOverlay == null || _hitOverlay.IsDisposed) return;
+            try
+            {
+                if (_hitOverlay.Bounds != Bounds) _hitOverlay.Bounds = Bounds;
+            }
+            catch { }
+        }
+
+        private void SyncHitOverlayVisibility()
+        {
+            if (_hitOverlay == null || _hitOverlay.IsDisposed) return;
+            try
+            {
+                if (Visible && !_loginYielding && !_userHidden)
+                {
+                    SyncHitOverlayBounds();
+                    if (!_hitOverlay.Visible) _hitOverlay.Show();
+                    if (_hitOverlay.IsHandleCreated) NativePetWin32.AssertTopMost(_hitOverlay.Handle, _prefs.TopMost && !_menuOpen);
+                }
+                else
+                {
+                    if (_hitOverlay.Visible) _hitOverlay.Hide();
+                }
+            }
+            catch { }
+        }
+
+        public void SetLoginYieldMode(bool yielding)
+        {
+            if (IsDisposed) return;
+            if (_loginYielding == yielding) return;
+            _loginYielding = yielding;
+            if (yielding)
+            {
+                if (IsHandleCreated) NativePetWin32.AssertTopMost(Handle, false);
+                if (Visible) Hide();
+                SyncHitOverlayVisibility();
+            }
+            else if (!_userHidden && _telemetry != null && _telemetry.Enabled)
+            {
+                if (!Visible) Show();
+                AssertTopMostNow();
+                SyncHitOverlayVisibility();
+                ApplyWindowRegionFromHits();
+            }
+        }
+
+        public void ShowNotice(string text, string mood)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            EvalJs("window.__petApi && window.__petApi.showNotice(" + MiniJson.Stringify(text, false) + ", " + MiniJson.Stringify(mood ?? "ciallo", false) + ");");
+        }
+
+        public void ResetQuotaCache()
+        {
+            _lastQuotaUsedPct = -1;
+            _lastQuotaSummary = "";
+            _lastQuotaUpdatedMs = 0;
+        }
 
         public WebViewPetForm(string baseDir, PetAssetServer server)
         {
@@ -1410,7 +2008,7 @@ namespace AgyClaudeStyle.Watcher
             ShowInTaskbar = false;
             TopMost = _prefs.TopMost;
             StartPosition = FormStartPosition.Manual;
-            BackColor = Color.Black;
+            BackColor = Color.FromArgb(255, 1, 0, 1);
             Cursor = Cursors.Hand;
 
             UpdateWindowMetrics(false);
@@ -1435,8 +2033,16 @@ namespace AgyClaudeStyle.Watcher
             _menu.Opening += (s, e) =>
             {
                 _menuOpen = true;
-                // Temporarily lower pet below the context menu instead of clearing Region (keeps pet visible while menu stays cleanly on top)
+                _prevMenuLBtn = (NativePetWin32.GetAsyncKeyState(0x01) & 0x8000) != 0;
+                _prevMenuRBtn = (NativePetWin32.GetAsyncKeyState(0x02) & 0x8000) != 0;
+                _prevMenuMBtn = (NativePetWin32.GetAsyncKeyState(0x04) & 0x8000) != 0;
+                _prevMenuEsc = (NativePetWin32.GetAsyncKeyState(0x1B) & 0x8000) != 0;
                 if (IsHandleCreated) NativePetWin32.AssertTopMost(Handle, false);
+                if (_hitOverlay != null && _hitOverlay.IsHandleCreated)
+                {
+                    NativePetWin32.AssertTopMost(_hitOverlay.Handle, false);
+                    SetClickThrough(true);
+                }
             };
             _menu.Opened += (s, e) =>
             {
@@ -1445,7 +2051,7 @@ namespace AgyClaudeStyle.Watcher
                     if (_menu.IsHandleCreated)
                     {
                         NativePetWin32.AssertTopMost(_menu.Handle, true);
-                        NativePetWin32.SetForegroundWindow(_menu.Handle);
+                        NativePetWin32.TryActivateMenuWindow(_menu.Handle);
                     }
                 }
                 catch { }
@@ -1460,6 +2066,9 @@ namespace AgyClaudeStyle.Watcher
             MouseDown += OnPetMouseDown;
             MouseMove += OnPetMouseMove;
             MouseUp += OnPetMouseUp;
+            Move += (s, e) => SyncHitOverlayBounds();
+            Resize += (s, e) => SyncHitOverlayBounds();
+            VisibleChanged += (s, e) => SyncHitOverlayVisibility();
 
             _tapResolveTimer = new System.Windows.Forms.Timer();
             _tapResolveTimer.Interval = 260;
@@ -1474,11 +2083,98 @@ namespace AgyClaudeStyle.Watcher
             _tickTimer.Tick += OnPhysicsAndPointerTick;
             _tickTimer.Start();
 
-            // Win32 TopMost watchdog: keeps pet reliably above all standard windows & taskbar without stealing focus
+            // Win32 TopMost & WebView2 ghost-window click-through watchdog:
+            // keeps pet reliably above standard windows, recovers if monitor topology/resolution shrunk, and ensures Chromium's hidden top-level Chrome_WidgetWin_1 NEVER steals desktop clicks.
             _topmostTimer = new System.Windows.Forms.Timer();
             _topmostTimer.Interval = 1500;
-            _topmostTimer.Tick += (s, e) => { if (!_dragging && !_throwing) AssertTopMostNow(); };
+            _topmostTimer.Tick += (s, e) =>
+            {
+                if (!_dragging && !_throwing)
+                {
+                    EnsureWithinVisibleScreen(true);
+                    AssertTopMostNow();
+                    if (!_roamActive) NotifyWebViewPositionChanged(false);
+                }
+                EnforceWebViewGhostClickThrough(true);
+            };
             _topmostTimer.Start();
+
+            try
+            {
+                Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnSystemDisplaySettingsChanged;
+                Microsoft.Win32.SystemEvents.SessionSwitch += OnSystemSessionSwitch;
+            }
+            catch { }
+        }
+
+        private void OnSystemDisplaySettingsChanged(object sender, EventArgs e)
+        {
+            ScheduleDisplayRecovery("DisplaySettingsChanged");
+        }
+
+        private void OnSystemSessionSwitch(object sender, Microsoft.Win32.SessionSwitchEventArgs e)
+        {
+            if (e != null && (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock
+                || e.Reason == Microsoft.Win32.SessionSwitchReason.ConsoleConnect
+                || e.Reason == Microsoft.Win32.SessionSwitchReason.RemoteConnect))
+            {
+                ScheduleDisplayRecovery("SessionSwitch:" + e.Reason);
+            }
+        }
+
+        private void ScheduleDisplayRecovery(string reason)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke((Action)(() => RecoverLayoutAfterDisplayChange(reason)));
+            }
+            catch { }
+        }
+
+        private void RecoverLayoutAfterDisplayChange(string reason)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                float oldX = _fx;
+                float oldY = _fy;
+                UpdateWindowMetrics(true);
+                ClampIntoScreen();
+                MoveWindowFast(_fx, _fy);
+                SaveCurrentPos();
+                if (_dcomp != null) { try { _dcomp.Commit(); } catch { } }
+                if (_ctrl2 != null) { try { _ctrl2.put_IsVisible(Visible ? 1 : 0); } catch { } }
+                NotifyWebViewPositionChanged(true);
+                AssertTopMostNow();
+                EnforceWebViewGhostClickThrough(true);
+                string scrName = "";
+                try { scrName = Screen.FromControl(this).DeviceName; } catch { }
+                WritePetLog(string.Format("DisplayRecovery({0}) ({1},{2})->({3},{4}) {5}x{6} dpi={7:0.00} screen={8}",
+                    reason, (int)Math.Round(oldX), (int)Math.Round(oldY), Left, Top, Width, Height, CurrentDpiScale(), scrName));
+            }
+            catch { }
+        }
+
+        private void EnsureWithinVisibleScreen(bool saveOnFix)
+        {
+            if (IsDisposed || !IsHandleCreated || !Visible) return;
+            try
+            {
+                float beforeX = _fx;
+                float beforeY = _fy;
+                ClampIntoScreen();
+                if (Math.Abs(_fx - beforeX) >= 4f || Math.Abs(_fy - beforeY) >= 4f)
+                {
+                    MoveWindowFast(_fx, _fy);
+                    if (saveOnFix) SaveCurrentPos();
+                    else NotifyWebViewPositionChanged(true);
+                    if (_dcomp != null) { try { _dcomp.Commit(); } catch { } }
+                    WritePetLog(string.Format("ScreenBoundsGuard pulled pet back ({0},{1})->({2},{3}) size={4}x{5}",
+                        (int)Math.Round(beforeX), (int)Math.Round(beforeY), (int)Math.Round(_fx), (int)Math.Round(_fy), Width, Height));
+                }
+            }
+            catch { }
         }
 
         protected override CreateParams CreateParams
@@ -1486,7 +2182,11 @@ namespace AgyClaudeStyle.Watcher
             get
             {
                 CreateParams cp = base.CreateParams;
-                cp.ExStyle |= NativePetWin32.WS_EX_NOREDIRECTIONBITMAP
+                // Visual host uses WS_EX_LAYERED + LWA_COLORKEY (fully transparent host background) + WS_EX_TRANSPARENT
+                // so DirectComposition renders full unclipped wide animations & bubbles while ALWAYS passing all mouse/drag events through.
+                // Interactive pointer hit-testing is handled exclusively by the invisible PetHitOverlayForm restricted to pet body + bubbles.
+                cp.ExStyle |= NativePetWin32.WS_EX_LAYERED
+                            | NativePetWin32.WS_EX_TRANSPARENT
                             | NativePetWin32.WS_EX_TOOLWINDOW
                             | NativePetWin32.WS_EX_TOPMOST
                             | NativePetWin32.WS_EX_NOACTIVATE;
@@ -1496,12 +2196,43 @@ namespace AgyClaudeStyle.Watcher
 
         protected override bool ShowWithoutActivation { get { return !_inputFocusActive; } }
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            NativePetWin32.SetLayeredWindowAttributes(Handle, NativePetWin32.COLORKEY_TRANSPARENT, 0, NativePetWin32.LWA_COLORKEY);
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (_webReady)
+            {
+                EvalJs("window.__petApi && window.__petApi.setVisible(" + (Visible ? "true" : "false") + ");");
+            }
+        }
+
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == NativePetWin32.WM_ACTIVATE)
+            {
+                int state = m.WParam.ToInt32() & 0xFFFF;
+                if (state == NativePetWin32.WA_INACTIVE && _inputFocusActive)
+                {
+                    _inputFocusActive = false;
+                    if (IsHandleCreated)
+                    {
+                        NativePetWin32.SetNoActivate(Handle, true);
+                    }
+                }
+            }
             if (m.Msg == NativePetWin32.WM_MOUSEACTIVATE && !_inputFocusActive)
             {
                 m.Result = (IntPtr)NativePetWin32.MA_NOACTIVATE;
                 return;
+            }
+            if (m.Msg == 0x007E || m.Msg == 0x02E0) // WM_DISPLAYCHANGE / WM_DPICHANGED
+            {
+                ScheduleDisplayRecovery(m.Msg == 0x007E ? "WM_DISPLAYCHANGE" : "WM_DPICHANGED");
             }
             base.WndProc(ref m);
         }
@@ -1539,6 +2270,7 @@ namespace AgyClaudeStyle.Watcher
                     _ctrl2.put_Bounds(new NativePetWin32.RECT { Left = 0, Top = 0, Right = ClientSize.Width, Bottom = ClientSize.Height });
                 }
                 catch { }
+                NotifyWebViewPositionChanged(true);
             }
             if (_dcomp != null)
             {
@@ -1579,6 +2311,15 @@ namespace AgyClaudeStyle.Watcher
             try { scrName = Screen.FromControl(this).DeviceName; } catch { }
             WritePetLog(string.Format("FormLoad hwnd=0x{0:X} rect=({1},{2}) {3}x{4} dpi={5:0.00} topMost={6} screen={7}",
                 IsHandleCreated ? Handle.ToInt64() : 0L, Left, Top, Width, Height, CurrentDpiScale(), _prefs.TopMost, scrName));
+            if (_hitOverlay == null)
+            {
+                _hitOverlay = new PetHitOverlayForm();
+                _hitOverlay.MouseDown += OnPetMouseDown;
+                _hitOverlay.MouseMove += OnPetMouseMove;
+                _hitOverlay.MouseUp += OnPetMouseUp;
+            }
+            SyncHitOverlayBounds();
+            SyncHitOverlayVisibility();
             InitWebView2DirectComposition();
             AssertTopMostNow();
             ScheduleDailyUpdateCheck();
@@ -1636,8 +2377,113 @@ namespace AgyClaudeStyle.Watcher
                                     }
                                 }
                                 AssertTopMostNow();
+                                NotifyWebViewPositionChanged(true);
+                                EnforceWebViewGhostClickThrough(true);
+                                ScheduleWebViewGhostGuardBurst();
                             }));
                     }));
+            }
+            catch { }
+        }
+
+        private void ScheduleWebViewGhostGuardBurst()
+        {
+            // Edge WebView2 creates its auxiliary top-level Chrome_WidgetWin_1 asynchronously after navigation/first commit.
+            int[] delays = new int[] { 250, 900, 2200 };
+            for (int i = 0; i < delays.Length; i++)
+            {
+                int ms = delays[i];
+                System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+                t.Interval = ms;
+                t.Tick += (s, e) =>
+                {
+                    t.Stop();
+                    t.Dispose();
+                    if (!IsDisposed) EnforceWebViewGhostClickThrough(true);
+                };
+                t.Start();
+            }
+        }
+
+        private void NotifyWebViewPositionChanged(bool force)
+        {
+            if (_ctrl2 == null || IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                int curX = Left;
+                int curY = Top;
+                if (!force && curX == _wv2LastNotifiedX && curY == _wv2LastNotifiedY) return;
+                _wv2LastNotifiedX = curX;
+                _wv2LastNotifiedY = curY;
+                _ctrl2.NotifyParentWindowPositionChanged();
+            }
+            catch { }
+            EnforceWebViewGhostClickThrough(false);
+        }
+
+        private void EnforceWebViewGhostClickThrough(bool fullRescan)
+        {
+            if (IsDisposed) return;
+            try
+            {
+                // Visual host window MUST always remain click-through; interactive hits belong solely to PetHitOverlayForm.
+                if (IsHandleCreated)
+                {
+                    NativePetWin32.ApplyLayeredClickThrough(Handle, true);
+                }
+
+                if (fullRescan || _wv2GhostHwnds.Count == 0)
+                {
+                    uint selfPid = (uint)Process.GetCurrentProcess().Id;
+                    HashSet<uint> wv2Pids = NativePetWin32.GetChildWebView2Pids(selfPid);
+                    if (wv2Pids.Count > 0)
+                    {
+                        NativePetWin32.EnumWindows((hWnd, lParam) =>
+                        {
+                            uint pid;
+                            NativePetWin32.GetWindowThreadProcessId(hWnd, out pid);
+                            if (!wv2Pids.Contains(pid)) return true;
+                            StringBuilder clsSb = new StringBuilder(64);
+                            NativePetWin32.GetClassName(hWnd, clsSb, clsSb.Capacity);
+                            string cls = clsSb.ToString();
+                            bool isChromeTop = cls.StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal);
+                            if (!isChromeTop && !NativePetWin32.IsWindowVisible(hWnd)) return true;
+                            _wv2GhostHwnds.Add(hWnd);
+                            return true;
+                        }, IntPtr.Zero);
+                    }
+                }
+
+                if (_wv2GhostHwnds.Count == 0) return;
+
+                List<IntPtr> stale = null;
+                foreach (IntPtr h in _wv2GhostHwnds)
+                {
+                    if (!NativePetWin32.IsWindow(h))
+                    {
+                        if (stale == null) stale = new List<IntPtr>();
+                        stale.Add(h);
+                        continue;
+                    }
+                    int beforeEx;
+                    int afterEx;
+                    if (NativePetWin32.EnsureGhostWindowClickThrough(h, out beforeEx, out afterEx))
+                    {
+                        StringBuilder clsSb = new StringBuilder(64);
+                        NativePetWin32.GetClassName(h, clsSb, clsSb.Capacity);
+                        StringBuilder titleSb = new StringBuilder(128);
+                        NativePetWin32.GetWindowText(h, titleSb, titleSb.Capacity);
+                        uint wpid;
+                        NativePetWin32.GetWindowThreadProcessId(h, out wpid);
+                        WritePetLog(string.Format(
+                            "WebView2GhostClickThrough hwnd=0x{0:X} pid={1} cls={2} title=[{3}] ex=0x{4:X}->0x{5:X}",
+                            h.ToInt64(), wpid, clsSb.ToString(), titleSb.ToString(), beforeEx, afterEx));
+                    }
+                }
+                if (stale != null)
+                {
+                    for (int i = 0; i < stale.Count; i++) _wv2GhostHwnds.Remove(stale[i]);
+                }
             }
             catch { }
         }
@@ -1741,6 +2587,8 @@ namespace AgyClaudeStyle.Watcher
                     int rs = msg.ContainsKey("readyState") ? Convert.ToInt32(msg["readyState"]) : 0;
                     WritePetLog(string.Format("pet-ui ready, video={0}x{1} readyState={2}", vw, vh, rs));
                     AssertTopMostNow();
+                    NotifyWebViewPositionChanged(true);
+                    EnforceWebViewGhostClickThrough(true);
                 }
                 else if (type == "hitRects")
                 {
@@ -1850,6 +2698,7 @@ namespace AgyClaudeStyle.Watcher
                             SetClickThrough(false);
                             NativePetWin32.SetForegroundWindow(Handle);
                             if (_ctrl2 != null) { try { _ctrl2.MoveFocus(0); } catch { } }
+                            EnforceWebViewGhostClickThrough(false);
                         }
                     }
                 }
@@ -1875,37 +2724,30 @@ namespace AgyClaudeStyle.Watcher
 
         private void ApplyWindowRegionFromHits()
         {
-            // DirectComposition (WS_EX_NOREDIRECTIONBITMAP) cannot combine with WS_EX_LAYERED,
-            // so Win32 Form.Region is required to make the top 420px blank area truly click-through to desktop/windows behind.
-            // Because _petVisualRect covers the full 100%x100% 16:9 video canvas (all outer edges are pure alpha=0)
-            // and bubble rects are inflated by 16px for drop shadows, wide animations are NEVER clipped and blank top space NEVER blocks clicks.
-            if (IsDisposed || !IsHandleCreated) return;
+            // Visual window (WebViewPetForm) NEVER gets clipped by Form.Region so wide side animations and shadows stay 100% intact!
+            // Only the invisible PetHitOverlayForm gets a tight Region around the pet model body + interactive bubbles.
+            if (IsDisposed || _hitOverlay == null || _hitOverlay.IsDisposed || !_hitOverlay.IsHandleCreated) return;
             try
             {
                 Region nextReg = null;
                 lock (_hitLock)
                 {
-                    if (!_petVisualRect.IsEmpty)
-                    {
-                        nextReg = new Region(_petVisualRect);
-                    }
                     for (int i = 0; i < _hitRects.Count; i++)
                     {
                         Rectangle r = _hitRects[i].Rect;
+                        if (r.Width <= 0 || r.Height <= 0) continue;
                         if (_hitRects[i].Kind == "bubble")
                         {
-                            r = Rectangle.Inflate(r, 16, 16);
+                            r = Rectangle.Inflate(r, 4, 4);
                         }
                         if (nextReg == null) nextReg = new Region(r);
                         else nextReg.Union(r);
                     }
                 }
-                if (nextReg != null)
-                {
-                    Region prevReg = Region;
-                    Region = nextReg;
-                    if (prevReg != null) prevReg.Dispose();
-                }
+                if (nextReg == null) nextReg = new Region(Rectangle.Empty);
+                Region prevReg = _hitOverlay.Region;
+                _hitOverlay.Region = nextReg;
+                if (prevReg != null) prevReg.Dispose();
             }
             catch { }
         }
@@ -1929,15 +2771,38 @@ namespace AgyClaudeStyle.Watcher
 
         private void SetClickThrough(bool clickThrough)
         {
-            if (_isClickThrough == clickThrough || !IsHandleCreated) return;
+            if (_isClickThrough == clickThrough) return;
             _isClickThrough = clickThrough;
-            NativePetWin32.ApplyClickThrough(Handle, clickThrough);
+            if (_hitOverlay != null && _hitOverlay.IsHandleCreated && !_hitOverlay.IsDisposed)
+            {
+                NativePetWin32.ApplyLayeredClickThrough(_hitOverlay.Handle, clickThrough);
+            }
+        }
+
+        private void SetMouseCapture(bool capture)
+        {
+            try
+            {
+                if (_hitOverlay != null && _hitOverlay.IsHandleCreated && !_hitOverlay.IsDisposed)
+                {
+                    _hitOverlay.Capture = capture;
+                }
+                else
+                {
+                    Capture = capture;
+                }
+            }
+            catch { }
         }
 
         public void AssertTopMostNow()
         {
-            if (IsDisposed || !IsHandleCreated || !Visible || _menuOpen) return;
+            if (IsDisposed || !IsHandleCreated || !Visible || _menuOpen || _loginYielding) return;
             NativePetWin32.AssertTopMost(Handle, _prefs.TopMost);
+            if (_hitOverlay != null && _hitOverlay.IsHandleCreated && !_hitOverlay.IsDisposed && _hitOverlay.Visible)
+            {
+                NativePetWin32.AssertTopMost(_hitOverlay.Handle, _prefs.TopMost);
+            }
         }
 
         private static bool TryFindWorkAreaAt(int x, int y, out Rectangle wa)
@@ -1988,14 +2853,58 @@ namespace AgyClaudeStyle.Watcher
             return canvasTop + petH * 0.14f;
         }
 
-        private void ClampIntoScreen()
+        private Rectangle GetBestWorkAreaForPet()
         {
+            Rectangle petRect = new Rectangle((int)Math.Round(_fx), (int)Math.Round(_fy), Math.Max(1, Width), Math.Max(1, Height));
+            Screen[] screens = Screen.AllScreens;
+            Screen bestScreen = null;
+            long bestArea = 0;
+            if (screens != null)
+            {
+                for (int i = 0; i < screens.Length; i++)
+                {
+                    Screen sc = screens[i];
+                    if (sc == null) continue;
+                    Rectangle inter = Rectangle.Intersect(petRect, sc.Bounds);
+                    if (!inter.IsEmpty)
+                    {
+                        long area = (long)inter.Width * (long)inter.Height;
+                        if (area > bestArea)
+                        {
+                            bestArea = area;
+                            bestScreen = sc;
+                        }
+                    }
+                }
+            }
+            if (bestScreen != null) return bestScreen.WorkingArea;
             int cx = (int)Math.Round(_fx + Width / 2f);
             int footY = (int)Math.Round(_fy + Height - 20f);
-            Rectangle wa = Screen.FromPoint(new Point(cx, footY)).WorkingArea;
+            return Screen.FromPoint(new Point(cx, footY)).WorkingArea;
+        }
+
+        private void ClampIntoScreen()
+        {
+            Rectangle wa = GetBestWorkAreaForPet();
             float petTopOff = GetPetModelTopOffset();
             _fx = Math.Max(wa.Left - Width / 4f, Math.Min(wa.Right - Width * 0.75f, _fx));
             _fy = Math.Max(wa.Top - petTopOff, Math.Min(wa.Bottom - Height, _fy));
+        }
+
+        private void SendTiltToWeb(float rawDeg, bool force)
+        {
+            float clamped = _prefs.ThrowTilt ? Math.Max(-22f, Math.Min(22f, rawDeg)) : 0f;
+            if (Math.Abs(clamped) < 0.6f) clamped = 0f;
+            double now = NowMs();
+            if (!force)
+            {
+                if ((now - _lastTiltSentMs) < 16.0) return;
+                if (Math.Abs(clamped - _lastTiltSentDeg) < 0.8f && !(clamped == 0f && _lastTiltSentDeg != 0f)) return;
+            }
+            if (force && clamped == 0f && _lastTiltSentDeg == 0f) return;
+            _lastTiltSentDeg = clamped;
+            _lastTiltSentMs = now;
+            EvalJs("window.__petApi && window.__petApi.setTilt(" + clamped.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + ");");
         }
 
         private void SaveCurrentPos()
@@ -2003,12 +2912,52 @@ namespace AgyClaudeStyle.Watcher
             _prefs.SavedX = (int)Math.Round(_fx);
             _prefs.SavedY = (int)Math.Round(_fy);
             _prefs.Save(_baseDir);
+            NotifyWebViewPositionChanged(false);
         }
 
         private void ShowQuotaBalance()
         {
-            EvalJs("window.__petApi && window.__petApi.playBalance(" + _lastQuotaUsedPct + ", " + MiniJson.Stringify(_lastQuotaSummary ?? "", false) + ");");
+            double nowMs = NowMs();
+            int showPct = _lastQuotaUsedPct;
+            string showSummary = _lastQuotaSummary ?? "";
+            bool isStaleTelemetry = string.IsNullOrEmpty(showSummary)
+                || _lastQuotaUpdatedMs <= 0
+                || (nowMs - _lastQuotaUpdatedMs) > 30000.0;
+            // 若尚未收到前端遥测摘要或已超过 30s，立即从 accounts.json 当前活跃账号读取最新双池摘要，确保与底部宠物数据一致且绝不展示旧号残留
+            if (isStaleTelemetry)
+            {
+                try
+                {
+                    AccountVaultState st = AccountVaultHelper.ReadVaultState();
+                    string liveEmail;
+                    string actEmail = AccountVaultHelper.HasValidLiveCredential(out liveEmail) && !string.IsNullOrEmpty(liveEmail)
+                        ? liveEmail.Trim().ToLowerInvariant()
+                        : (st.ActiveEmail ?? "");
+                    for (int i = 0; i < st.Accounts.Count; i++)
+                    {
+                        if (string.Equals(st.Accounts[i].Email, actEmail, StringComparison.OrdinalIgnoreCase))
+                        {
+                            int fbPct;
+                            string fbSum = AccountVaultHelper.BuildActiveQuotaBubbleSummary(st.Accounts[i], AccountVaultHelper.NowMs(), out fbPct);
+                            if (!string.IsNullOrEmpty(fbSum))
+                            {
+                                showSummary = fbSum;
+                                if (fbPct >= 0) showPct = fbPct;
+                            }
+                            break;
+                        }
+                    }
+                }
+                catch { }
+            }
+            _lastQuotaBubbleShownMs = nowMs;
+            EvalJs("window.__petApi && window.__petApi.playBalance(" + showPct + ", " + MiniJson.Stringify(showSummary, false) + ");");
             AssertTopMostNow();
+            // 立即异步触发前端实测最新额度，回传后无缝更新已打开的额度气泡（并与底部宠物保持完全同步）
+            if (OnAccountAction != null)
+            {
+                try { OnAccountAction("refreshCurrentQuota", ""); } catch { }
+            }
         }
 
         private void OnTapResolveTick(object sender, EventArgs e)
@@ -2035,6 +2984,7 @@ namespace AgyClaudeStyle.Watcher
             _fy = wa.Bottom - Height - 2;
             MoveWindowFast(_fx, _fy);
             SaveCurrentPos();
+            SendTiltToWeb(0f, true);
             EvalJs("window.__petApi && window.__petApi.setThrowing(false); window.__petApi && window.__petApi.setFacing(false); window.__petApi && window.__petApi.squash(0.66);");
             AssertTopMostNow();
         }
@@ -2057,6 +3007,8 @@ namespace AgyClaudeStyle.Watcher
             if (hit == "bubble")
             {
                 _bubbleMouseDown = true;
+                SetMouseCapture(true);
+                SetClickThrough(false);
                 ForwardMouseToWeb(NativePetWin32.MOUSE_MOVE, e.Location);
                 ForwardMouseToWeb(NativePetWin32.MOUSE_LDOWN, e.Location);
                 return;
@@ -2103,6 +3055,8 @@ namespace AgyClaudeStyle.Watcher
             _roamActive = false;
             _dragTargetX = _fx;
             _dragTargetY = _fy;
+            _prevDragTargetX = _fx;
+            _smoothDragVx = 0f;
             _dragVx = 0f;
             _dragVy = 0f;
             _dragStartScreen = Cursor.Position;
@@ -2110,7 +3064,7 @@ namespace AgyClaudeStyle.Watcher
             _dragStartFormY = _fy;
             _trail.Clear();
             _trail.Add(Tuple.Create(_dragStartScreen.X, _dragStartScreen.Y, downNow));
-            Capture = true;
+            SetMouseCapture(true);
             SetClickThrough(false);
             if (wasThrowing)
             {
@@ -2170,6 +3124,7 @@ namespace AgyClaudeStyle.Watcher
             if (_bubbleMouseDown)
             {
                 _bubbleMouseDown = false;
+                SetMouseCapture(false);
                 ForwardMouseToWeb(NativePetWin32.MOUSE_LUP, e.Location);
                 EvalJs("window.__petApi && window.__petApi.handleBubbleClick(" + e.Location.X + "," + e.Location.Y + ");");
                 return;
@@ -2184,7 +3139,7 @@ namespace AgyClaudeStyle.Watcher
             _airCatchScored = false;
             _dragVx = 0f;
             _dragVy = 0f;
-            Capture = false;
+            SetMouseCapture(false);
             double now = NowMs();
 
             if (wasSlingshot)
@@ -2327,6 +3282,7 @@ namespace AgyClaudeStyle.Watcher
             ClampIntoScreen();
             MoveWindowFast(_fx, _fy);
             SaveCurrentPos();
+            SendTiltToWeb(0f, true);
             EvalJs("window.__petApi && window.__petApi.setDragging(false);");
             AssertTopMostNow();
         }
@@ -2350,6 +3306,7 @@ namespace AgyClaudeStyle.Watcher
             // 1. Overdamped spring drag-follow (or rigid 1:1 follow when DragSpring is off)
             if (_dragging && _lifted)
             {
+                float dragTiltVx = 0f;
                 if (_prefs.DragSpring)
                 {
                     float sdt = Math.Min(dt, 1f / 30f);
@@ -2359,15 +3316,21 @@ namespace AgyClaudeStyle.Watcher
                     _dragVy += ay * sdt;
                     _fx += _dragVx * sdt;
                     _fy += _dragVy * sdt;
+                    dragTiltVx = _dragVx;
                 }
                 else
                 {
+                    float instantVx = (_dragTargetX - _prevDragTargetX) / Math.Max(0.004f, dt);
+                    _smoothDragVx = _smoothDragVx * 0.55f + instantVx * 0.45f;
+                    _prevDragTargetX = _dragTargetX;
                     _fx = _dragTargetX;
                     _fy = _dragTargetY;
                     _dragVx = 0f;
                     _dragVy = 0f;
+                    dragTiltVx = _smoothDragVx;
                 }
                 MoveWindowFast(_fx, _fy);
+                SendTiltToWeb(dragTiltVx / 115f, false);
                 return;
             }
 
@@ -2391,6 +3354,8 @@ namespace AgyClaudeStyle.Watcher
                 float fallingVy = _vy;
                 bool bouncedFloor = false;
                 bool groundedNow = false;
+                bool hitImpact = false;
+                float maxImpactSpeed = 0f;
                 int wallFaceDir = 0; // -1 left, +1 right, 0 unchanged
                 float floorMaxY = 0f;
 
@@ -2427,6 +3392,12 @@ namespace AgyClaudeStyle.Watcher
                         bool canCrossLeft = _prefs.AllowCrossScreen && HasNeighborScreenHorizontal(nextCenterX - 10, nextFootY);
                         if (!canCrossLeft)
                         {
+                            float preVx = Math.Abs(_vx);
+                            if (preVx >= 420f)
+                            {
+                                hitImpact = true;
+                                if (preVx > maxImpactSpeed) maxImpactSpeed = preVx;
+                            }
                             _fx = minX;
                             _vx = Math.Abs(_vx) * restitution;
                             wallFaceDir = 1;
@@ -2437,6 +3408,12 @@ namespace AgyClaudeStyle.Watcher
                         bool canCrossRight = _prefs.AllowCrossScreen && HasNeighborScreenHorizontal(nextCenterX + 10, nextFootY);
                         if (!canCrossRight)
                         {
+                            float preVx = Math.Abs(_vx);
+                            if (preVx >= 420f)
+                            {
+                                hitImpact = true;
+                                if (preVx > maxImpactSpeed) maxImpactSpeed = preVx;
+                            }
                             _fx = maxX;
                             _vx = -Math.Abs(_vx) * restitution;
                             wallFaceDir = -1;
@@ -2455,6 +3432,12 @@ namespace AgyClaudeStyle.Watcher
                         bool canCrossUp = _prefs.AllowCrossScreen && TryFindWorkAreaAt((int)Math.Round(_fx + Width / 2f), floorWa.Top - 20, out upperWa);
                         if (!canCrossUp && ceilingBounce)
                         {
+                            float preVy = Math.Abs(_vy);
+                            if (preVy >= 480f)
+                            {
+                                hitImpact = true;
+                                if (preVy > maxImpactSpeed) maxImpactSpeed = preVy;
+                            }
                             _fy = floorMinY;
                             _vy = Math.Abs(_vy) * restitution;
                         }
@@ -2476,6 +3459,7 @@ namespace AgyClaudeStyle.Watcher
                 }
 
                 MoveWindowFast(_fx, _fy);
+                SendTiltToWeb(_vx / 115f, false);
 
                 if (wallFaceDir != 0)
                 {
@@ -2487,6 +3471,17 @@ namespace AgyClaudeStyle.Watcher
                     float t = Math.Min(1f, Math.Max(0f, (fallingVy - 260f) / 1240f));
                     float sq = Math.Max(0.58f, 0.84f - t * 0.26f);
                     EvalJs("window.__petApi && window.__petApi.squash(" + sq.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture) + ");");
+                    if (fallingVy >= 780f)
+                    {
+                        hitImpact = true;
+                        if (fallingVy > maxImpactSpeed) maxImpactSpeed = fallingVy;
+                    }
+                }
+                if (_prefs.CollisionAnim && hitImpact && (now - _lastCollisionImpactMs) >= 900.0)
+                {
+                    _lastCollisionImpactMs = now;
+                    float impactPow = Math.Min(1.0f, Math.Max(0.25f, (maxImpactSpeed - 400f) / 1400f));
+                    EvalJs("window.__petApi && window.__petApi.onImpact(" + impactPow.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture) + ");");
                 }
                 _throwPrevGrounded = groundedNow || (_fy >= floorMaxY - 1.0f);
 
@@ -2500,6 +3495,7 @@ namespace AgyClaudeStyle.Watcher
                     _throwLockedArea = Rectangle.Empty;
                     SetMotionActive(false);
                     SaveCurrentPos();
+                    SendTiltToWeb(0f, true);
                     EvalJs("window.__petApi && window.__petApi.setThrowing(false);");
                     AssertTopMostNow();
                 }
@@ -2542,10 +3538,35 @@ namespace AgyClaudeStyle.Watcher
         {
             if (!Visible || IsDisposed) return;
 
-            // Dynamic pixel-accurate transparent click-through (skip toggling during active throw to prevent DWM flicker)
+            bool lButtonDown = (NativePetWin32.GetAsyncKeyState(0x01) & 0x8000) != 0;
+            if ((_dragging || _bubbleMouseDown) && !lButtonDown)
+            {
+                _dragging = false;
+                _lifted = false;
+                _bubbleMouseDown = false;
+                SetMouseCapture(false);
+            }
+            if (_inputFocusActive && IsHandleCreated && NativePetWin32.GetForegroundWindow() != Handle)
+            {
+                _inputFocusActive = false;
+                NativePetWin32.SetNoActivate(Handle, true);
+            }
+            if (++_wv2GhostFastTick >= 6)
+            {
+                _wv2GhostFastTick = 0;
+                EnforceWebViewGhostClickThrough(false);
+            }
+
+            // Visual window is ALWAYS click-through & unclipped; only the invisible PetHitOverlayForm toggles WS_EX_TRANSPARENT!
+            // When external left-button drag happens (desktop file drag / browser selection), PetHitOverlayForm yields transparently with zero visual flicker.
             if (_menuOpen)
             {
-                // Keep pet window click-through while context menu / submenus are open so it never blocks menu selection
+                if (_menu == null || !_menu.Visible)
+                {
+                    _menuOpen = false;
+                    AssertTopMostNow();
+                    return;
+                }
                 SetClickThrough(true);
                 if (_hoveringPet)
                 {
@@ -2557,6 +3578,26 @@ namespace AgyClaudeStyle.Watcher
                     _hoveringBubble = false;
                     ForwardMouseToWeb(NativePetWin32.MOUSE_LEAVE, new Point(0, 0));
                     EvalJs("window.__petApi && window.__petApi.clearBubbleHover && window.__petApi.clearBubbleHover();");
+                }
+                // 100% 物理级外部点击 / ESC 自动关闭菜单兜底（不受 Windows 前台锁或 UIPI 影响）
+                bool rButtonDown = (NativePetWin32.GetAsyncKeyState(0x02) & 0x8000) != 0;
+                bool mButtonDown = (NativePetWin32.GetAsyncKeyState(0x04) & 0x8000) != 0;
+                bool escDown = (NativePetWin32.GetAsyncKeyState(0x1B) & 0x8000) != 0;
+                bool newClick = (lButtonDown && !_prevMenuLBtn) || (rButtonDown && !_prevMenuRBtn) || (mButtonDown && !_prevMenuMBtn);
+                bool newEsc = escDown && !_prevMenuEsc;
+                _prevMenuLBtn = lButtonDown;
+                _prevMenuRBtn = rButtonDown;
+                _prevMenuMBtn = mButtonDown;
+                _prevMenuEsc = escDown;
+                if (newEsc)
+                {
+                    try { _menu.Close(ToolStripDropDownCloseReason.Keyboard); } catch { }
+                    return;
+                }
+                if (newClick && !IsPointInsideMenuTree(_menu, Cursor.Position))
+                {
+                    try { _menu.Close(ToolStripDropDownCloseReason.AppClicked); } catch { }
+                    return;
                 }
             }
             else if (_dragging || _throwing || _bubbleMouseDown || _inputFocusActive)
@@ -2578,12 +3619,12 @@ namespace AgyClaudeStyle.Watcher
             {
                 Point screenPt = Cursor.Position;
                 Point clientPt = new Point(screenPt.X - Left, screenPt.Y - Top);
-                string hit = HitKindAt(clientPt);
+                string hit = lButtonDown ? "" : HitKindAt(clientPt);
                 bool inside = !string.IsNullOrEmpty(hit);
                 SetClickThrough(!inside);
-                if (inside)
+                if (inside && _hitOverlay != null && !_hitOverlay.IsDisposed)
                 {
-                    Cursor = Cursors.Hand;
+                    _hitOverlay.Cursor = Cursors.Hand;
                 }
                 bool hoverBubble = (hit == "bubble");
                 if (hoverBubble)
@@ -2623,9 +3664,25 @@ namespace AgyClaudeStyle.Watcher
             }
         }
 
+        private static bool IsPointInsideMenuTree(ToolStripDropDown menu, Point screenPt)
+        {
+            if (menu == null || menu.IsDisposed || !menu.Visible) return false;
+            if (menu.Bounds.Contains(screenPt)) return true;
+            for (int i = 0; i < menu.Items.Count; i++)
+            {
+                ToolStripDropDownItem ddi = menu.Items[i] as ToolStripDropDownItem;
+                if (ddi != null && ddi.HasDropDownItems && ddi.DropDown != null && ddi.DropDown.Visible)
+                {
+                    if (IsPointInsideMenuTree(ddi.DropDown, screenPt)) return true;
+                }
+            }
+            return false;
+        }
+
         private ContextMenuStrip BuildMenu()
         {
             ContextMenuStrip m = new ContextMenuStrip();
+            m.Renderer = _accountMenuRenderer;
 
             ToolStripMenuItem sizeMenu = new ToolStripMenuItem("📐 宠物大小");
             int[] sizes = new int[] { 220, 270, 320, 380, 440 };
@@ -2715,19 +3772,22 @@ namespace AgyClaudeStyle.Watcher
                     "待机呼吸休闲", "悠闲哼歌", "超大伸懒腰", "原地敲击桌面互动", "原地重力下蹲压缩",
                     "哈欠连天", "原地小憩沉眠", "女仆屈膝礼仪", "被吓一跳", "小幅度原地360度旋转展示",
                     "偷吃零食被抓住", "用鲸鱼尾巴拍打地面", "打瞌睡被惊醒", "照镜子", "整体换装试色",
-                    "轻快记录", "摇扇纳凉", "晨间刷牙"
+                    "轻快记录", "摇扇纳凉", "晨间刷牙", "敲木鱼", "吹泡泡糖", "举哑铃", "照哈哈镜",
+                    "戴墨镜", "侦探放大镜", "拧罐头"
                 }),
                 Tuple.Create("🎮 玩耍与才艺", new string[] {
                     "原地专心玩魔方", "原地蹲下玩玩具汽车", "鲸鱼吐泡泡特效", "原地跳跃抓碎头顶物品",
                     "玩游戏气急败坏", "玩水枪", "小提琴演奏", "蓝鲸现世", "优雅女仆舞", "轻快摇摆舞",
                     "可爱宅舞", "吹气球", "动物环绕", "放风筝", "拆礼物", "变鸽子", "扑克魔术",
                     "抽陀螺", "吹笛子", "蝴蝶蜜蜂环绕头顶开花", "撸猫", "凭空生花", "骑木马",
-                    "三球抛接", "踢毽子", "下五子棋", "荡秋千"
+                    "三球抛接", "踢毽子", "下五子棋", "荡秋千", "折纸飞机", "戴耳机嗨歌", "拆盲盒",
+                    "抓娃娃", "拍立得自拍", "叠纸杯", "钓鱼", "拼拼图", "浇花开花",
+                    "跳绳", "追红点", "抽幸运签", "玩毛线球", "吹小喇叭", "玩溜溜球", "转呼啦圈"
                 }),
                 Tuple.Create("🍚 干饭与零食", new string[] {
                     "吃白饭", "吃饭·碗饭", "吃饭团", "期待开饭", "吃早餐", "吃午餐", "吃晚餐",
                     "大口吃零食", "吃Token", "吃冰淇淋融化", "吃大闸蟹", "吃糖葫芦", "吃长寿面",
-                    "吃西瓜", "涮火锅"
+                    "吃西瓜", "涮火锅", "手冲咖啡", "吃酸柠檬", "吃棉花糖", "厨师颠勺", "喝珍珠奶茶"
                 }),
                 Tuple.Create("🏮 时节与节日", new string[] {
                     "被落叶淹没", "插茱萸赏菊", "中秋赏月吃月饼", "堆雪人", "放烟花", "吃粽子",
@@ -2775,6 +3835,34 @@ namespace AgyClaudeStyle.Watcher
             m.Items.Add("🌤️ 查询当前天气 (悬停按 W)", null, (s, e) => EvalJs("window.__petApi && window.__petApi.showWeather(true);"));
             m.Items.Add("📝 头顶待办清单 (悬停按 D)", null, (s, e) => EvalJs("window.__petApi && window.__petApi.toggleTodoPanel();"));
             m.Items.Add("💰 看看额度用量 (双击宠物)", null, (s, e) => ShowQuotaBalance());
+            _accountsRootMenuItem = new ToolStripMenuItem("🔑 账号与额度调度");
+            _accountsRootMenuItem.DropDownOpening += (s, e) =>
+            {
+                try
+                {
+                    if (_accountsRootMenuItem.DropDown != null)
+                    {
+                        _accountsRootMenuItem.DropDown.Renderer = _accountMenuRenderer;
+                    }
+                }
+                catch { }
+            };
+            _accountsRootMenuItem.DropDownOpened += (s, e) =>
+            {
+                try
+                {
+                    if (_accountsRootMenuItem.DropDown != null && _accountsRootMenuItem.DropDown.IsHandleCreated)
+                    {
+                        NativePetWin32.AssertTopMost(_accountsRootMenuItem.DropDown.Handle, true);
+                    }
+                }
+                catch { }
+            };
+            m.Items.Add(_accountsRootMenuItem);
+            if (_accountsRootMenuItem.DropDown != null)
+            {
+                _accountsRootMenuItem.DropDown.Renderer = _accountMenuRenderer;
+            }
             m.Items.Add("💬 聊一句 & 发贴图 (悬停按 C)", null, (s, e) => EvalJs("window.__petApi && window.__petApi.triggerChatter();"));
             m.Items.Add(new ToolStripSeparator());
 
@@ -2918,6 +4006,14 @@ namespace AgyClaudeStyle.Watcher
             _ceilingBounceMenuItem.Click += (s, e) => { _prefs.CeilingBounce = !_prefs.CeilingBounce; _prefs.Save(_baseDir); };
             physicsMenu.DropDownItems.Add(_ceilingBounceMenuItem);
 
+            _throwTiltMenuItem = new ToolStripMenuItem("🛸 抛拽速度倾斜与回正");
+            _throwTiltMenuItem.Click += (s, e) => { _prefs.ThrowTilt = !_prefs.ThrowTilt; _prefs.Save(_baseDir); if (!_prefs.ThrowTilt) SendTiltToWeb(0f, true); };
+            physicsMenu.DropDownItems.Add(_throwTiltMenuItem);
+
+            _collisionAnimMenuItem = new ToolStripMenuItem("💥 边缘/重砸撞击反应");
+            _collisionAnimMenuItem.Click += (s, e) => { _prefs.CollisionAnim = !_prefs.CollisionAnim; _prefs.Save(_baseDir); };
+            physicsMenu.DropDownItems.Add(_collisionAnimMenuItem);
+
             physicsMenu.DropDownItems.Add(new ToolStripSeparator());
             physicsMenu.DropDownItems.Add("↩️ 恢复默认物理参数", null, (s, e) =>
             {
@@ -3001,7 +4097,7 @@ namespace AgyClaudeStyle.Watcher
                 }
             }
             catch { }
-            return "2.0.0";
+            return "2.1.0";
         }
 
         private static int CompareSemVer(string a, string b)
@@ -3351,6 +4447,272 @@ namespace AgyClaudeStyle.Watcher
             }
         }
 
+        private void RebuildAccountsMenu()
+        {
+            if (_accountsRootMenuItem == null) return;
+            try
+            {
+                // 严禁在 WinForms UI 线程同步访问 243MB SQLite 或 state.vscdb，避免右键菜单卡死 UI 线程；改为后台异步同步并广播给底部宠物
+                double nowSyncMs = NowMs();
+                if (nowSyncMs - _lastBgCockpitSyncMs > 5000.0)
+                {
+                    _lastBgCockpitSyncMs = nowSyncMs;
+                    Action<string, string> pushAction = OnAccountAction;
+                    ThreadPool.QueueUserWorkItem((_) =>
+                    {
+                        try
+                        {
+                            int synced = AccountVaultHelper.SyncFromCockpitLocal();
+                            if (synced > 0 && pushAction != null)
+                            {
+                                pushAction("pushSnapshot", "");
+                            }
+                        }
+                        catch { }
+                    });
+                }
+                if (_accountsRootMenuItem.DropDown != null)
+                {
+                    _accountsRootMenuItem.DropDown.Renderer = _accountMenuRenderer;
+                }
+                AccountVaultState st = AccountVaultHelper.ReadVaultState();
+                string liveActiveEmail;
+                bool hasLive = AccountVaultHelper.HasValidLiveCredential(out liveActiveEmail) && !string.IsNullOrEmpty(liveActiveEmail);
+                string effectiveActiveEmail = hasLive ? liveActiveEmail.Trim().ToLowerInvariant() : (st.ActiveEmail ?? "");
+                if (hasLive && !string.Equals(effectiveActiveEmail, st.ActiveEmail, StringComparison.OrdinalIgnoreCase))
+                {
+                    Action<string, string> pushAfterCap = OnAccountAction;
+                    ThreadPool.QueueUserWorkItem((_) =>
+                    {
+                        try
+                        {
+                            string capMsg;
+                            if (AccountVaultHelper.CaptureCurrentAccount(out capMsg) != null && pushAfterCap != null)
+                            {
+                                pushAfterCap("pushSnapshot", "");
+                            }
+                        }
+                        catch { }
+                    });
+                }
+                long nowMs = AccountVaultHelper.NowMs();
+                _accountsRootMenuItem.DropDownItems.Clear();
+
+                if (st.Accounts.Count == 0)
+                {
+                    ToolStripMenuItem emptyItem = new ToolStripMenuItem("（尚未录入账号 · 请先在 Antigravity 登录）");
+                    emptyItem.Enabled = false;
+                    _accountsRootMenuItem.DropDownItems.Add(emptyItem);
+                    _accountsRootMenuItem.Text = "🔑 账号与额度调度 (暂无账号)";
+                }
+                else
+                {
+                    float dpi = CurrentDpiScale();
+                    int itemW = (int)Math.Round(560 * dpi);
+                    int singleH = (int)Math.Round(52 * dpi);
+                    int dualH = (int)Math.Round(70 * dpi);
+                    if (_accountsRootMenuItem.DropDown != null)
+                    {
+                        _accountsRootMenuItem.DropDown.AutoSize = true;
+                        _accountsRootMenuItem.DropDown.MinimumSize = new Size(itemW + 14, 0);
+                    }
+                    string activeBrief = "";
+                    for (int i = 0; i < st.Accounts.Count; i++)
+                    {
+                        AccountRecordInfo acc = st.Accounts[i];
+                        bool isActive = string.Equals(acc.Email, effectiveActiveEmail, StringComparison.OrdinalIgnoreCase);
+                        double? eff5h, min5h, effW, effMin, prefPct;
+                        long r5At, rWAt;
+                        bool r5Reset, rWReset;
+                        AccountVaultHelper.ComputeEffectiveQuota(acc, nowMs, "", out eff5h, out r5At, out r5Reset, out min5h, out effW, out rWAt, out rWReset, out effMin, out prefPct);
+                        double? g5, gW, c5, cW;
+                        long g5R, gWR, c5R, cWR;
+                        bool g5Rst, gWRst, c5Rst, cWRst;
+                        AccountVaultHelper.ExtractDualPoolQuota(acc, nowMs, out g5, out g5R, out g5Rst, out gW, out gWR, out gWRst, out c5, out c5R, out c5Rst, out cW, out cWR, out cWRst);
+                        string tierBadge = AccountVaultHelper.ResolveTierBadge(acc);
+
+                        AccountMenuItemData tagData = new AccountMenuItemData();
+                        tagData.Email = acc.Email ?? "";
+                        tagData.TierBadge = tierBadge;
+                        tagData.HasSnapshot = acc.HasSnapshot;
+                        tagData.Priority = acc.Priority;
+                        tagData.IsActive = isActive;
+                        tagData.FiveHourPct = eff5h;
+                        tagData.MinFiveHourPct = min5h;
+                        tagData.FiveHourResetText = r5Reset ? "已重置" : AccountVaultHelper.FormatResetCountdown(r5At, nowMs);
+                        tagData.WeeklyPct = effW;
+                        tagData.WeeklyResetText = rWReset ? "已重置" : AccountVaultHelper.FormatResetCountdown(rWAt, nowMs);
+                        tagData.Gemini5hPct = g5;
+                        tagData.Gemini5hResetText = g5Rst ? "已重置" : AccountVaultHelper.FormatResetCountdown(g5R, nowMs);
+                        tagData.GeminiWeeklyPct = gW;
+                        tagData.GeminiWeeklyResetText = gWRst ? "已重置" : AccountVaultHelper.FormatResetCountdown(gWR, nowMs);
+                        tagData.Claude5hPct = c5;
+                        tagData.Claude5hResetText = c5Rst ? "已重置" : AccountVaultHelper.FormatResetCountdown(c5R, nowMs);
+                        tagData.ClaudeWeeklyPct = cW;
+                        tagData.ClaudeWeeklyResetText = cWRst ? "已重置" : AccountVaultHelper.FormatResetCountdown(cWR, nowMs);
+                        if (acc.Quota != null)
+                        {
+                            tagData.UpdatedAgeText = AccountVaultHelper.FormatQuotaAge(acc.Quota.UpdatedAtMs, nowMs);
+                            tagData.SourceLabel = AccountVaultHelper.FormatQuotaSourceLabel(acc.Quota.Source);
+                            tagData.IsStale = acc.Quota.UpdatedAtMs > 0 && (nowMs - acc.Quota.UpdatedAtMs) > 1800000L;
+                            tagData.AvailableCredits = acc.Quota.AvailableCredits;
+                        }
+                        tagData.Dpi = dpi;
+
+                        bool hasDual = (g5.HasValue || gW.HasValue) && (c5.HasValue || cW.HasValue);
+                        ToolStripMenuItem accItem = new ToolStripMenuItem(acc.Email ?? "");
+                        accItem.Tag = tagData;
+                        accItem.AutoSize = false;
+                        accItem.Margin = Padding.Empty;
+                        accItem.Size = new Size(itemW, hasDual ? dualH : singleH);
+                        accItem.ToolTipText = AccountVaultHelper.BuildAccountTooltip(acc, nowMs);
+                        if (isActive)
+                        {
+                            string tPart = string.IsNullOrEmpty(tierBadge) ? "" : " " + tierBadge;
+                            if (eff5h.HasValue) activeBrief = string.Format(System.Globalization.CultureInfo.InvariantCulture, " · 当前{0} 5h {1}%", tPart, Math.Round(eff5h.Value));
+                            else if (!string.IsNullOrEmpty(tPart)) activeBrief = " · 当前" + tPart;
+                            accItem.Click += (s, e) => ShowQuotaBalance();
+                        }
+                        else if (acc.HasSnapshot)
+                        {
+                            string targetEmail = acc.Email;
+                            accItem.Click += (s, e) =>
+                            {
+                                if (OnAccountAction != null) OnAccountAction("switch", targetEmail);
+                            };
+                        }
+                        else
+                        {
+                            string targetEmail = acc.Email;
+                            accItem.Click += (s, e) =>
+                            {
+                                // 若用户刚通过外部（如 Cockpit Tools）切到了该账号，直接原地捕获并绑定快照，无需重启登录！
+                                string liveNow;
+                                if (AccountVaultHelper.HasValidLiveCredential(out liveNow)
+                                    && string.Equals(liveNow, targetEmail, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    if (OnAccountAction != null) OnAccountAction("capture", targetEmail);
+                                    return;
+                                }
+                                if (IsHandleCreated) NativePetWin32.AssertTopMost(Handle, false);
+                                if (_hitOverlay != null && _hitOverlay.IsHandleCreated) NativePetWin32.AssertTopMost(_hitOverlay.Handle, false);
+                                DialogResult dr = MessageBox.Show(
+                                    string.Format("账号 {0} 尚未保存本地登录快照。\n\n• 快捷绑定：你也可以先用 Cockpit 或手动切到 {0}，宠物会自动记住（或点底部「📸 捕获/刷新当前登录账号快照」原地绑定），无需重登浏览器。\n• 或者点「是」由宠物保存当前号后重启进入官方登录页录入 {0}。", targetEmail),
+                                    "录入备用账号",
+                                    MessageBoxButtons.YesNo,
+                                    MessageBoxIcon.Information);
+                                if (dr == DialogResult.Yes && OnAccountAction != null)
+                                {
+                                    OnAccountAction("loginNew", targetEmail);
+                                }
+                                else
+                                {
+                                    AssertTopMostNow();
+                                }
+                            };
+                        }
+                        _accountsRootMenuItem.DropDownItems.Add(accItem);
+                    }
+                    int capturedCnt = 0;
+                    for (int i = 0; i < st.Accounts.Count; i++) { if (st.Accounts[i].HasSnapshot) capturedCnt++; }
+                    _accountsRootMenuItem.Text = string.Format("🔑 账号与额度调度 (已存 {0}/{1}{2})", capturedCnt, st.Accounts.Count, activeBrief);
+                }
+
+                _accountsRootMenuItem.DropDownItems.Add(new ToolStripSeparator());
+                _accountsRootMenuItem.DropDownItems.Add("➕ 登录并录入新账号 (清空重启去登录)", null, (s, e) =>
+                {
+                    if (IsHandleCreated) NativePetWin32.AssertTopMost(Handle, false);
+                    DialogResult dr = MessageBox.Show(
+                        "将先保存当前已登录账号的凭证快照并暂时隐藏桌宠，然后关闭并重启 Antigravity 进入官方登录页。\n你在浏览器选择另一个 Google 账号登录完成后，宠物会自动记住它并恢复显示！\n\n是否立即开始？",
+                        "添加新账号",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Question);
+                    if (dr == DialogResult.Yes && OnAccountAction != null) OnAccountAction("loginNew", "");
+                    else AssertTopMostNow();
+                });
+                _accountsRootMenuItem.DropDownItems.Add("📸 捕获/刷新当前登录账号快照", null, (s, e) =>
+                {
+                    if (OnAccountAction != null) OnAccountAction("capture", "");
+                });
+                _accountsRootMenuItem.DropDownItems.Add("🔄 从 Cockpit 同步账号与额度", null, (s, e) =>
+                {
+                    if (OnAccountAction != null) OnAccountAction("syncCockpit", "");
+                });
+                _accountsRootMenuItem.DropDownItems.Add("🔁 刷新全部账号额度", null, (s, e) =>
+                {
+                    if (OnAccountAction != null) OnAccountAction("refreshAll", "");
+                });
+                ToolStripMenuItem autoItem = new ToolStripMenuItem(string.Format("⚡ 额度低于 {0}% 自动切号 (90s冷却)", st.AutoSwitchThresholdPct));
+                autoItem.Checked = st.AutoSwitchEnabled;
+                autoItem.Click += (s, e) =>
+                {
+                    if (OnAccountAction != null) OnAccountAction("toggleAutoSwitch", "");
+                };
+                _accountsRootMenuItem.DropDownItems.Add(autoItem);
+
+                ToolStripMenuItem threshSub = new ToolStripMenuItem(string.Format("🎚️ 自动切号触发阈值 (当前 ≤{0}%)", st.AutoSwitchThresholdPct));
+                int[] threshOpts = new int[] { 0, 5, 10, 15 };
+                string[] threshLabels = new string[] { "≤ 0% (彻底耗尽才切)", "≤ 5% (快用完时切 · 推荐)", "≤ 10% (提前切换)", "≤ 15% (充裕切换)" };
+                for (int ti = 0; ti < threshOpts.Length; ti++)
+                {
+                    int tv = threshOpts[ti];
+                    ToolStripMenuItem tMi = new ToolStripMenuItem(threshLabels[ti]);
+                    tMi.Checked = st.AutoSwitchThresholdPct == tv;
+                    tMi.Click += (s, e) =>
+                    {
+                        if (OnAccountAction != null) OnAccountAction("setThreshold", tv.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    };
+                    threshSub.DropDownItems.Add(tMi);
+                }
+                threshSub.DropDownOpened += (s, e) =>
+                {
+                    try { if (threshSub.DropDown != null && threshSub.DropDown.IsHandleCreated) NativePetWin32.AssertTopMost(threshSub.DropDown.Handle, true); } catch { }
+                };
+                _accountsRootMenuItem.DropDownItems.Add(threshSub);
+
+                int prioCount = 0;
+                for (int pi = 0; pi < st.Accounts.Count; pi++) { if (st.Accounts[pi].Priority) prioCount++; }
+                ToolStripMenuItem prioSub = new ToolStripMenuItem(string.Format("⭐ 设置优先使用账号 (已选 {0} 个 · 可多选)", prioCount));
+                if (st.Accounts.Count == 0)
+                {
+                    ToolStripMenuItem noneP = new ToolStripMenuItem("（暂无账号）");
+                    noneP.Enabled = false;
+                    prioSub.DropDownItems.Add(noneP);
+                }
+                else
+                {
+                    for (int pi = 0; pi < st.Accounts.Count; pi++)
+                    {
+                        AccountRecordInfo pa = st.Accounts[pi];
+                        string pEmail = pa.Email ?? "";
+                        string pTier = AccountVaultHelper.ResolveTierBadge(pa);
+                        string pLabel = (pa.Priority ? "★ " : "☆ ") + pEmail + (string.IsNullOrEmpty(pTier) ? "" : " [" + pTier + "]");
+                        ToolStripMenuItem pMi = new ToolStripMenuItem(pLabel);
+                        pMi.Checked = pa.Priority;
+                        pMi.Click += (s, e) =>
+                        {
+                            if (OnAccountAction != null) OnAccountAction("togglePriority", pEmail);
+                        };
+                        prioSub.DropDownItems.Add(pMi);
+                    }
+                }
+                prioSub.DropDownOpened += (s, e) =>
+                {
+                    try { if (prioSub.DropDown != null && prioSub.DropDown.IsHandleCreated) NativePetWin32.AssertTopMost(prioSub.DropDown.Handle, true); } catch { }
+                };
+                _accountsRootMenuItem.DropDownItems.Add(prioSub);
+
+                ToolStripMenuItem prioRetItem = new ToolStripMenuItem("🔁 优先账号 5h 恢复后自动切回 (空闲时)");
+                prioRetItem.Checked = st.PriorityReturnEnabled;
+                prioRetItem.Click += (s, e) =>
+                {
+                    if (OnAccountAction != null) OnAccountAction("togglePriorityReturn", "");
+                };
+                _accountsRootMenuItem.DropDownItems.Add(prioRetItem);
+            }
+            catch { }
+        }
+
         private void AttachTopMostToSubMenus(ToolStripItemCollection items)
         {
             if (items == null) return;
@@ -3413,6 +4775,8 @@ namespace AgyClaudeStyle.Watcher
             }
             if (_dragSpringMenuItem != null) _dragSpringMenuItem.Checked = _prefs.DragSpring;
             if (_ceilingBounceMenuItem != null) _ceilingBounceMenuItem.Checked = _prefs.CeilingBounce;
+            if (_throwTiltMenuItem != null) _throwTiltMenuItem.Checked = _prefs.ThrowTilt;
+            if (_collisionAnimMenuItem != null) _collisionAnimMenuItem.Checked = _prefs.CollisionAnim;
             _chatterMenuItem.Checked = _prefs.ChatterEnabled;
             _taskBubbleMenuItem.Checked = _prefs.TaskBubbleEnabled;
             _topMostMenuItem.Checked = _prefs.TopMost;
@@ -3425,6 +4789,7 @@ namespace AgyClaudeStyle.Watcher
                     ? "⚡ agy-fast 加速插件（已开启 · 减轮次省额度）"
                     : (afInstalled ? "⚡ agy-fast 加速插件（已关闭 · 点击开启）" : "⚡ agy-fast 加速插件（未安装 · 点击一键部署）");
             }
+            RebuildAccountsMenu();
             if (_updateMenuItem != null)
             {
                 string curVer = ReadInstalledVersion();
@@ -3491,7 +4856,7 @@ namespace AgyClaudeStyle.Watcher
                 if (_menu.IsHandleCreated)
                 {
                     NativePetWin32.AssertTopMost(_menu.Handle, true);
-                    NativePetWin32.SetForegroundWindow(_menu.Handle);
+                    NativePetWin32.TryActivateMenuWindow(_menu.Handle);
                 }
             }
             catch { }
@@ -3501,13 +4866,28 @@ namespace AgyClaudeStyle.Watcher
         {
             if (next == null) return;
             _telemetry = next;
+            bool quotaChanged = false;
             if (next.QuotaUsedPct >= 0 && next.QuotaUsedPct <= 100)
             {
-                _lastQuotaUsedPct = next.QuotaUsedPct;
+                if (next.QuotaUsedPct != _lastQuotaUsedPct)
+                {
+                    _lastQuotaUsedPct = next.QuotaUsedPct;
+                    quotaChanged = true;
+                }
+                _lastQuotaUpdatedMs = NowMs();
             }
             if (!string.IsNullOrEmpty(next.QuotaSummary))
             {
-                _lastQuotaSummary = next.QuotaSummary;
+                if (!string.Equals(next.QuotaSummary, _lastQuotaSummary, StringComparison.Ordinal))
+                {
+                    _lastQuotaSummary = next.QuotaSummary;
+                    quotaChanged = true;
+                }
+                _lastQuotaUpdatedMs = NowMs();
+            }
+            if (quotaChanged && _lastQuotaBubbleShownMs > 0 && (NowMs() - _lastQuotaBubbleShownMs) <= 10000.0)
+            {
+                EvalJs("window.__petApi && window.__petApi.updateBalanceText && window.__petApi.updateBalanceText(" + _lastQuotaUsedPct + ", " + MiniJson.Stringify(_lastQuotaSummary ?? "", false) + ");");
             }
             if (!next.Enabled)
             {
@@ -3518,7 +4898,7 @@ namespace AgyClaudeStyle.Watcher
                 }
                 return;
             }
-            if (!_userHidden && !Visible)
+            if (!_userHidden && !_loginYielding && !Visible)
             {
                 WritePetLog("Show() called because Telemetry.Enabled=true");
                 Show();
@@ -3544,6 +4924,8 @@ namespace AgyClaudeStyle.Watcher
         {
             if (disposing)
             {
+                try { Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnSystemDisplaySettingsChanged; } catch { }
+                try { Microsoft.Win32.SystemEvents.SessionSwitch -= OnSystemSessionSwitch; } catch { }
                 _vsyncStop = true;
                 _vsyncRunning = false;
                 try { _vsyncWake.Set(); } catch { }
@@ -3553,6 +4935,7 @@ namespace AgyClaudeStyle.Watcher
                 try { _topmostTimer.Stop(); _topmostTimer.Dispose(); } catch { }
                 try { _tapResolveTimer.Stop(); _tapResolveTimer.Dispose(); } catch { }
                 try { _menu.Dispose(); } catch { }
+                try { if (_hitOverlay != null && !_hitOverlay.IsDisposed) { _hitOverlay.Close(); _hitOverlay.Dispose(); } } catch { }
                 try { if (_ctrl2 != null) _ctrl2.Close(); } catch { }
             }
             base.Dispose(disposing);
@@ -3603,17 +4986,24 @@ namespace AgyClaudeStyle.Watcher
         private WebViewPetForm _form;
         private ApplicationContext _ctx;
         private volatile bool _disposed = false;
+        private volatile bool _hasRunningTask = false;
 
         public bool IsPetUiAlive
         {
             get { return !_disposed && _uiThread != null && _uiThread.IsAlive && _form != null && !_form.IsDisposed; }
         }
 
+        public bool HasRunningTask
+        {
+            get { return _hasRunningTask; }
+        }
+
         private DesktopNekoHost(
             string baseDir,
             bool initialEnabled,
             Action<bool> onVisibilityChanged,
-            Action<string, string, string> onActivateConversation)
+            Action<string, string, string> onActivateConversation,
+            Action<string, string> onAccountAction)
         {
             _globalEnabled = initialEnabled;
             _server = new PetAssetServer(baseDir);
@@ -3639,6 +5029,7 @@ namespace AgyClaudeStyle.Watcher
                     _form.OnDesktopVisibilityChanged = onVisibilityChanged;
                     _form.OnTaskDismissed = DismissTask;
                     _form.OnActivateConversation = onActivateConversation;
+                    _form.OnAccountAction = onAccountAction;
                     if (initialEnabled)
                     {
                         _form.Show();
@@ -3684,19 +5075,64 @@ namespace AgyClaudeStyle.Watcher
             string baseDir,
             bool initialEnabled = true,
             Action<bool> onVisibilityChanged = null,
-            Action<string, string, string> onActivateConversation = null)
+            Action<string, string, string> onActivateConversation = null,
+            Action<string, string> onAccountAction = null)
         {
             try
             {
                 string webmDir = Path.Combine(baseDir, "anims", "webm");
                 string htmlPath = Path.Combine(baseDir, "pet-ui.html");
                 if (!Directory.Exists(webmDir) || !File.Exists(htmlPath)) return null;
-                return new DesktopNekoHost(baseDir, initialEnabled, onVisibilityChanged, onActivateConversation);
+                return new DesktopNekoHost(baseDir, initialEnabled, onVisibilityChanged, onActivateConversation, onAccountAction);
             }
             catch
             {
                 return null;
             }
+        }
+
+        public void SetLoginYieldMode(bool yielding)
+        {
+            if (_disposed || _form == null || _form.IsDisposed) return;
+            try
+            {
+                if (_form.IsHandleCreated)
+                {
+                    _form.BeginInvoke((Action)(() => _form.SetLoginYieldMode(yielding)));
+                }
+            }
+            catch { }
+        }
+
+        public void ShowNotice(string text, string mood)
+        {
+            if (_disposed || _form == null || _form.IsDisposed || string.IsNullOrEmpty(text)) return;
+            try
+            {
+                if (_form.IsHandleCreated)
+                {
+                    _form.BeginInvoke((Action)(() => _form.ShowNotice(text, mood)));
+                }
+            }
+            catch { }
+        }
+
+        public void ResetQuotaCache()
+        {
+            lock (_syncLock)
+            {
+                _lastQuotaUsedPct = -1;
+                _lastQuotaSummary = "";
+            }
+            if (_disposed || _form == null || _form.IsDisposed) return;
+            try
+            {
+                if (_form.IsHandleCreated)
+                {
+                    _form.BeginInvoke((Action)(() => _form.ResetQuotaCache()));
+                }
+            }
+            catch { }
         }
 
         public void RemoveSource(string sourceId)
@@ -4669,18 +6105,27 @@ namespace AgyClaudeStyle.Watcher
                 {
                     _globalEnabled = !Equals(syncObj["enabled"], false);
                 }
-                if (syncObj.ContainsKey("quotaUsedPct") && syncObj["quotaUsedPct"] != null)
-                {
-                    try
-                    {
-                        int qPct = Convert.ToInt32(syncObj["quotaUsedPct"]);
-                        if (qPct >= 0 && qPct <= 100) _lastQuotaUsedPct = qPct;
-                    }
-                    catch { }
-                }
+                string qSum = "";
                 if (syncObj.ContainsKey("quotaSummary") && syncObj["quotaSummary"] != null)
                 {
-                    string qSum = Convert.ToString(syncObj["quotaSummary"]).Trim();
+                    qSum = Convert.ToString(syncObj["quotaSummary"]).Trim();
+                }
+                // 过滤加载中/上下文占位文案，只采纳前端实测到的真实额度，防止覆盖桌面宠物的真实双池额度
+                bool isPlaceholderQuota = !string.IsNullOrEmpty(qSum)
+                    && (qSum.IndexOf("加载中", StringComparison.Ordinal) >= 0
+                        || qSum.IndexOf("Loading Quota", StringComparison.OrdinalIgnoreCase) >= 0
+                        || qSum.IndexOf("Fetching latest quota", StringComparison.OrdinalIgnoreCase) >= 0);
+                if (!isPlaceholderQuota)
+                {
+                    if (syncObj.ContainsKey("quotaUsedPct") && syncObj["quotaUsedPct"] != null)
+                    {
+                        try
+                        {
+                            int qPct = Convert.ToInt32(syncObj["quotaUsedPct"]);
+                            if (qPct >= 0 && qPct <= 100) _lastQuotaUsedPct = qPct;
+                        }
+                        catch { }
+                    }
                     if (!string.IsNullOrEmpty(qSum)) _lastQuotaSummary = qSum;
                 }
 
@@ -4911,6 +6356,7 @@ namespace AgyClaudeStyle.Watcher
                 {
                     merged.WorkState = "idle";
                 }
+                _hasRunningTask = merged.Running;
             }
 
             try

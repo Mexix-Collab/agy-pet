@@ -443,13 +443,15 @@ test('inject expression mounts and REMOVE_EXPRESSION cleanly tears down on simul
     const settingKeys = new Set(
       appearancePanel.querySelectorAll('#ag-cs-settings-sec button').map((b) => b.getAttribute('data-ag-cs-key'))
     );
-    assert.equal(settingKeys.size, 20);
+    assert.equal(settingKeys.size, 23);
     for (const expectedKey of [
       'language',
       'homeLayout',
       'palette',
       'logoInk',
       'sidebarRestyle',
+      'sidebarCompact',
+      'sidebarFoldEmpty',
       'composerRestyle',
       'effortSliderStyle',
       'effortAccent',
@@ -457,6 +459,7 @@ test('inject expression mounts and REMOVE_EXPRESSION cleanly tears down on simul
       'smoothCaret',
       'mascot',
       'homeRipple',
+      'fileContextMenu',
       'inlineStats',
       'ringMode',
       'turnBadges',
@@ -4823,5 +4826,627 @@ test('diagnoseHostCompat, scanMissingI18n, and i18nExtra hot-refresh via refresh
 
   api.destroy();
 });
+
+test('desktop pet enforces click-through on WebView2 auxiliary Chrome_WidgetWin_1 ghost windows and syncs parent position', () => {
+  const nekoPath = path.resolve('installer', 'watcher', 'DesktopNeko.cs');
+  const src = fs.readFileSync(nekoPath, 'utf8');
+  assert.match(src, /GetChildWebView2Pids\s*\(/, 'must isolate own child msedgewebview2.exe processes');
+  assert.match(src, /EnsureGhostWindowClickThrough\s*\(/, 'must enforce WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW on WebView2 top-level ghost windows');
+  assert.match(src, /EnforceWebViewGhostClickThrough\s*\(/, 'must continuously guard Chrome_WidgetWin_* windows against losing click-through');
+  assert.match(src, /NotifyParentWindowPositionChanged\s*\(\s*\)/, 'must sync parent window position to WebView2 CompositionController');
+  assert.match(src, /private\s+bool\s+_isClickThrough\s*=\s*true\s*;/, '_isClickThrough initial state must match PetHitOverlayForm WS_EX_TRANSPARENT');
+});
+
+test('account switching uses full process-tree cleanup, hung-host recovery, AuthBootstrap guard, and dual-pet quota sync', () => {
+  const cdpSrc = fs.readFileSync(path.resolve('installer', 'common', 'CdpClient.cs'), 'utf8');
+  assert.match(cdpSrc, /IsAntigravitySidecarCommandLine\s*\(/, 'must exclude ELECTRON_RUN_AS_NODE sidecar Antigravity.exe from GUI host detection');
+  assert.match(cdpSrc, /KillProcessTree\s*\(/, 'must terminate language_server and Antigravity process trees with taskkill /T /F');
+  assert.match(cdpSrc, /TryCloseBrowserViaCdp\s*\(/, 'must attempt graceful CDP Browser.close before force killing');
+  assert.match(cdpSrc, /SendMessageTimeoutW\s*\(/, 'must detect hung Antigravity windows so relaunch recovers instead of staying stuck');
+  assert.match(cdpSrc, /RemoveStaleLockFileIfNoHost\s*\(/, 'must clean up stale lockfile once no Antigravity host remains');
+  assert.match(cdpSrc, /SyncSystemProxyToStartInfo\s*\(/, 'LaunchAntigravityWithCdp must align with live Windows system proxy instead of inheriting stale explorer proxy env');
+
+  const progSrc = fs.readFileSync(path.resolve('installer', 'watcher', 'Program.cs'), 'utf8');
+  assert.match(progSrc, /watch\.prev\.log/, 'must preserve previous watch.log across restarts for crash diagnostics');
+  assert.match(progSrc, /isInAccountSwitchProtection\s*\(\s*\)/, 'watchFreshWindowStallAsync must not reload/close windows during account switch guard');
+  assert.match(progSrc, /nekoHost\.ResetQuotaCache\s*\(\s*\)/, 'must reset desktop pet quota cache immediately on account switch');
+
+  const nekoSrc = fs.readFileSync(path.resolve('installer', 'watcher', 'DesktopNeko.cs'), 'utf8');
+  assert.match(nekoSrc, /public\s+void\s+ResetQuotaCache\s*\(\s*\)/, 'DesktopNeko must expose ResetQuotaCache');
+  assert.match(nekoSrc, /ThreadPool\.QueueUserWorkItem/, 'RebuildAccountsMenu must not block UI thread with synchronous SQLite Cockpit sync');
+  assert.match(nekoSrc, /DisplaySettingsChanged/, 'DesktopNeko must recover bounds when monitor topology or resolution changes');
+  assert.match(nekoSrc, /EnsureWithinVisibleScreen\s*\(/, 'DesktopNeko watchdog must pull pet back into visible screen working area');
+
+  const uiSrc = fs.readFileSync(path.resolve('ui-runtime.js'), 'utf8');
+  assert.match(uiSrc, /qInfo\s*&&\s*qInfo\.hasQuota\s*&&\s*qInfo\.usedPct\s*>=\s*0/, 'syncNekoToDesktop must never push loading/context placeholder as real quota');
+  assert.match(uiSrc, /openNekoContextMenu\(crabState\.menuPos\.x,\s*crabState\.menuPos\.y,\s*true\)/, 'setAccountsSnapshot must hot-refresh open dock context menu');
+});
+
+test('sidebar-polish: tags tree hierarchy, folds empty projects on demand, and cleans up on destroy', () => {
+  const vm = require('node:vm');
+  assert.equal(cdp.DEFAULT_CONFIG.sidebarFoldEmpty, true);
+  assert.equal(cdp.validateConfigSetting('sidebarFoldEmpty', true), true);
+  assert.equal(cdp.validateConfigSetting('sidebarFoldEmpty', 'yes'), false);
+  assert.ok(cdp.RUNTIME_PARTS.includes('sidebar-polish.js'));
+  assert.ok(cdp.RUNTIME_PARTS.indexOf('sidebar-polish.js') < cdp.RUNTIME_PARTS.indexOf('ui-runtime.js'));
+
+  const css = cdp.readCss();
+  assert.ok(css.includes('[data-ag-cs-sb-children="1"]::before'));
+  assert.ok(css.includes('[data-ag-cs-sidebar-fold-empty="on"]'));
+  assert.ok(css.includes('[data-ag-cs-sb-active="1"]::before'));
+  assert.ok(css.includes('.ag-cs-ctx-header'));
+  assert.ok(css.includes('.ag-cs-ctx-model-row'));
+
+  const makeNode = (tag, opts = {}) => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      attributes: { ...(opts.attrs || {}) },
+      children: [],
+      parentElement: null,
+      _text: opts.text || '',
+      get textContent() {
+        return this._text || this.children.map((c) => c.textContent).join('');
+      },
+      set textContent(v) {
+        this._text = String(v || '');
+      },
+      getAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+      },
+      setAttribute(k, v) {
+        this.attributes[k] = String(v);
+      },
+      removeAttribute(k) {
+        delete this.attributes[k];
+      },
+      hasAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attributes, k);
+      },
+      get nextElementSibling() {
+        if (!this.parentElement) return null;
+        const idx = this.parentElement.children.indexOf(this);
+        return idx >= 0 && idx + 1 < this.parentElement.children.length ? this.parentElement.children[idx + 1] : null;
+      },
+      appendChild(ch) {
+        ch.parentElement = this;
+        this.children.push(ch);
+        return ch;
+      },
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      matches(sel) {
+        return sel.split(',').some((rawPart) => {
+          const part = rawPart.trim();
+          if (!part) return false;
+          const tagMatch = /^([a-zA-Z0-9_-]+)/.exec(part);
+          let rest = part;
+          if (tagMatch) {
+            if (this.tagName !== tagMatch[1].toUpperCase()) return false;
+            rest = part.slice(tagMatch[1].length);
+          }
+          const attrMatches = [...rest.matchAll(/\[([^\]=*~]+)(\*)?(?:="([^"]*)")?\]/g)];
+          for (const m of attrMatches) {
+            const [, attrName, isContains, expected] = m;
+            const actual = this.getAttribute(attrName);
+            if (expected === undefined) {
+              if (actual === null) return false;
+            } else if (isContains === '*') {
+              if (actual === null || !actual.includes(expected)) return false;
+            } else if (actual !== expected) {
+              return false;
+            }
+          }
+          if (part.startsWith('.') && !(this.getAttribute('class') || '').split(/\s+/).includes(part.slice(1))) {
+            return false;
+          }
+          return true;
+        });
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const ch of n.children) {
+            if (ch.matches(sel)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      },
+    };
+    return el;
+  };
+
+  const doc = makeNode('document');
+  const rootSidebar = makeNode('div', { attrs: { 'data-testid': 'conversation-list-sidebar' } });
+  doc.appendChild(rootSidebar);
+
+  const g1 = makeNode('div');
+  const g1HeaderWrap = makeNode('div');
+  const g1Btn = makeNode('button', { attrs: { 'data-testid': 'project-header' }, text: 'agy-pet' });
+  g1HeaderWrap.appendChild(g1Btn);
+  const g1Body = makeNode('div');
+  const g1Row = makeNode('div', { attrs: { 'data-testid': 'conversation-row-sidebar', 'data-selected': 'true' }, text: 'Active chat' });
+  g1Body.appendChild(g1Row);
+  g1.appendChild(g1HeaderWrap);
+  g1.appendChild(g1Body);
+  rootSidebar.appendChild(g1);
+
+  const g2 = makeNode('div');
+  const g2HeaderWrap = makeNode('div');
+  const g2Btn = makeNode('button', { attrs: { 'data-testid': 'project-header' }, text: 'empty-proj' });
+  g2HeaderWrap.appendChild(g2Btn);
+  const g2Body = makeNode('div');
+  const g2EmptyRow = makeNode('div', { text: '还没有对话' });
+  g2Body.appendChild(g2EmptyRow);
+  g2.appendChild(g2HeaderWrap);
+  g2.appendChild(g2Body);
+  rootSidebar.appendChild(g2);
+
+  const src = fs.readFileSync(path.resolve('sidebar-polish.js'), 'utf8');
+  const sandbox = {
+    globalThis: {},
+    window: {},
+    document: doc,
+    location: { pathname: '/' },
+    module: { exports: {} },
+  };
+  vm.runInNewContext(src, sandbox);
+  const sidebarPolish = sandbox.module.exports;
+
+  const cfg = { sidebarRestyle: true, sidebarFoldEmpty: true };
+  const inst = sidebarPolish.create({
+    getCfg: () => cfg,
+    isDestroyed: () => false,
+    scheduleSync: () => {},
+  });
+
+  inst.sync();
+  assert.equal(g1.getAttribute('data-ag-cs-sb-has-active'), '1');
+  assert.equal(g1Body.getAttribute('data-ag-cs-sb-children'), '1');
+  assert.equal(g1Row.getAttribute('data-ag-cs-sb-active'), '1');
+  assert.equal(g2.getAttribute('data-ag-cs-sb-empty'), '1');
+  assert.equal(g2EmptyRow.getAttribute('data-ag-cs-sb-folded'), '1');
+
+  const peekRes = inst.onClick({
+    target: g2Btn,
+    preventDefault() {},
+    stopPropagation() {},
+    stopImmediatePropagation() {},
+  });
+  assert.equal(peekRes, true);
+  assert.equal(g2.getAttribute('data-ag-cs-sb-peek'), '1');
+  assert.equal(g2EmptyRow.getAttribute('data-ag-cs-sb-folded'), null);
+
+  inst.destroy();
+  assert.equal(g1.hasAttribute('data-ag-cs-sb-group'), false);
+  assert.equal(g2EmptyRow.hasAttribute('data-ag-cs-sb-folded'), false);
+});
+
+test('desktop pet v0.4.10 upgrades: ThrowTilt, CollisionAnim, multi-DPI clamp, hidden chatter pause, and agy-fast 0.3.4', () => {
+  const nekoSrc = fs.readFileSync(path.resolve('installer', 'watcher', 'DesktopNeko.cs'), 'utf8');
+  assert.match(nekoSrc, /public\s+bool\s+ThrowTilt\s*=\s*true\s*;/);
+  assert.match(nekoSrc, /public\s+bool\s+CollisionAnim\s*=\s*true\s*;/);
+  assert.match(nekoSrc, /GetBestWorkAreaForPet\s*\(/);
+  assert.match(nekoSrc, /SendTiltToWeb\s*\(/);
+  assert.match(nekoSrc, /OnVisibleChanged\s*\(/);
+  assert.match(nekoSrc, /window\.__petApi\.onImpact\(/);
+
+  const petUi = fs.readFileSync(path.resolve('installer', 'watcher', 'pet-ui.html'), 'utf8');
+  assert.match(petUi, /setTilt\s*\(/);
+  assert.match(petUi, /onImpact\s*\(/);
+  assert.match(petUi, /setVisible\s*\(/);
+  assert.match(petUi, /overflow-wrap:\s*anywhere/);
+
+  const afPkg = JSON.parse(fs.readFileSync(path.resolve('plugins', 'agy-fast', 'package.json'), 'utf8'));
+  assert.equal(afPkg.version, '0.3.4');
+});
+
+test('file-menu: reveals generated files in Explorer/Finder, opens HTML in default browser, and guards local paths', async () => {
+  const vm = require('node:vm');
+  assert.equal(cdp.DEFAULT_CONFIG.fileContextMenu, true);
+  assert.equal(cdp.DEFAULT_CONFIG.htmlBrowser, 'ego');
+  assert.equal(cdp.validateConfigSetting('fileContextMenu', true), true);
+  assert.equal(cdp.validateConfigSetting('fileContextMenu', 'no'), false);
+  assert.equal(cdp.validateConfigSetting('htmlBrowser', 'ego'), true);
+  assert.equal(cdp.validateConfigSetting('htmlBrowser', 'system'), true);
+  assert.equal(cdp.validateConfigSetting('htmlBrowser', 'chrome'), false);
+  assert.deepEqual(
+    cdp.buildBrowserArgs(['--single-argument', '%1'], 'file:///z:/a/preview.html'),
+    ['--single-argument', 'file:///z:/a/preview.html']
+  );
+  assert.deepEqual(
+    cdp.buildBrowserArgs(['--single-argument', '"%1"'], 'file:///z:/a/my file.html'),
+    ['--single-argument', 'file:///z:/a/my%20file.html']
+  );
+  assert.ok(cdp.RUNTIME_PARTS.includes('file-menu.js'));
+  assert.ok(cdp.RUNTIME_PARTS.indexOf('file-menu.js') < cdp.RUNTIME_PARTS.indexOf('ui-runtime.js'));
+
+  assert.throws(() => cdp.resolveLocalFilePath('\\\\fileserver\\share\\a.html'), /UNC/);
+  assert.throws(() => cdp.resolveLocalFilePath('file://evil-host/c$/a.html'), /非本地/);
+  assert.equal(
+    cdp.resolveLocalFilePath('file:///C:/Users/demo/C%23/index.html#L10-L20?t=1', { platform: 'win32' }),
+    'C:\\Users\\demo\\C#\\index.html'
+  );
+
+  const css = cdp.readCss();
+  assert.ok(css.includes('.ag-cs-file-menu'));
+  assert.ok(css.includes('.ag-cs-action-toast'));
+
+  const faCs = fs.readFileSync(path.resolve('installer', 'common', 'FileActionHelper.cs'), 'utf8');
+  assert.match(faCs, /RevealInExplorer\s*\(/);
+  assert.match(faCs, /ForceBringWindowToFront\s*\(/);
+  assert.match(faCs, /CabinetWClass/);
+  assert.match(faCs, /OpenInDefaultBrowser\s*\(/);
+  assert.match(faCs, /BuildBrowserArguments\s*\(/);
+  assert.match(faCs, /TryGetEgoBrowserCommand\s*\(/);
+  assert.match(faCs, /egoliteHTM/);
+  assert.match(faCs, /\/select,/);
+  assert.match(faCs, /UrlAssociations\\/);
+
+  const makeNode = (tag, opts = {}) => {
+    const listeners = {};
+    const el = {
+      tagName: tag.toUpperCase(),
+      attributes: { ...(opts.attrs || {}) },
+      style: {},
+      children: [],
+      parentElement: null,
+      className: '',
+      _text: opts.text || '',
+      get textContent() {
+        return this._text || this.children.map((c) => c.textContent).join('');
+      },
+      set textContent(v) {
+        this._text = String(v || '');
+      },
+      classList: {
+        _set: new Set(),
+        add(c) { this._set.add(c); },
+        remove(c) { this._set.delete(c); },
+        toggle(c, force) { if (force) this._set.add(c); else this._set.delete(c); },
+        contains(c) { return this._set.has(c); },
+      },
+      getAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+      },
+      setAttribute(k, v) {
+        this.attributes[k] = String(v);
+      },
+      removeAttribute(k) {
+        delete this.attributes[k];
+      },
+      appendChild(ch) {
+        ch.parentElement = this;
+        this.children.push(ch);
+        return ch;
+      },
+      remove() {
+        if (this.parentElement) {
+          this.parentElement.children = this.parentElement.children.filter((x) => x !== this);
+          this.parentElement = null;
+        }
+      },
+      contains(t) {
+        let cur = t;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      addEventListener(ev, fn) {
+        listeners[ev] = listeners[ev] || [];
+        listeners[ev].push(fn);
+      },
+      removeEventListener(ev, fn) {
+        if (listeners[ev]) listeners[ev] = listeners[ev].filter((f) => f !== fn);
+      },
+      dispatch(ev, evObj = {}) {
+        for (const fn of listeners[ev] || []) fn({ target: this, stopPropagation() {}, ...evObj });
+      },
+      matches(sel) {
+        return sel.split(',').some((rawPart) => {
+          const part = rawPart.trim();
+          if (!part) return false;
+          if (part.startsWith('.')) return this.className.split(/\s+/).includes(part.slice(1));
+          if (part.startsWith('#')) return (this.attributes.id || '') === part.slice(1);
+          const tagMatch = /^([a-zA-Z0-9_-]+)/.exec(part);
+          let rest = part;
+          if (tagMatch) {
+            if (this.tagName !== tagMatch[1].toUpperCase()) return false;
+            rest = part.slice(tagMatch[1].length);
+          }
+          for (const m of rest.matchAll(/\[([^\]=^$*]+)(\^=|\*=|=)?"?([^"\]]*)"?\]/g)) {
+            const [, attrName, op, expected] = m;
+            const actual = this.getAttribute(attrName);
+            if (!op) { if (actual === null) return false; }
+            else if (op === '^=') { if (actual === null || !actual.startsWith(expected)) return false; }
+            else if (op === '*=') { if (actual === null || !actual.includes(expected)) return false; }
+            else if (actual !== expected) return false;
+          }
+          return true;
+        });
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const ch of n.children) {
+            if (ch.matches(sel)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      },
+    };
+    return el;
+  };
+
+  const docListeners = {};
+  const body = makeNode('body');
+  const htmlLink = makeNode('a', { attrs: { href: 'file:///D:/work/report.html' }, text: 'report.html' });
+  const exeLink = makeNode('a', { attrs: { href: 'file:///D:/work/AGY-Pet.exe' }, text: 'AGY-Pet.exe' });
+  const fiberChip = makeNode('button', { text: 'preview.htm' });
+  fiberChip.__reactFiber$1 = { memoizedProps: { uri: 'file:///D:/work/preview.htm#L12' }, return: null };
+  body.appendChild(htmlLink);
+  body.appendChild(exeLink);
+  body.appendChild(fiberChip);
+
+  const sentActions = [];
+  const doc = {
+    body,
+    createElement: (t) => makeNode(t),
+    querySelector: (s) => body.querySelector(s),
+    querySelectorAll: (s) => body.querySelectorAll(s),
+    addEventListener(ev, fn) { docListeners[ev] = fn; },
+    removeEventListener(ev, fn) { if (docListeners[ev] === fn) delete docListeners[ev]; },
+  };
+  const sandbox = {
+    globalThis: {},
+    window: null,
+    document: doc,
+    setTimeout,
+    clearTimeout,
+    module: { exports: {} },
+  };
+  sandbox.window = sandbox;
+  sandbox.__agClaudeStyleSetting = (raw) => {
+    const parsed = JSON.parse(raw);
+    sentActions.push(parsed);
+    if (parsed.value?.reqId && typeof sandbox.__agCsFileActionReply === 'function') {
+      sandbox.__agCsFileActionReply(parsed.value.reqId, { ok: true });
+    }
+  };
+  vm.runInNewContext(fs.readFileSync(path.resolve('file-menu.js'), 'utf8'), sandbox);
+  const fileMenu = sandbox.module.exports;
+
+  assert.equal(fileMenu.isHtmlPath('file:///D:/a.html#L5'), true);
+  assert.equal(fileMenu.isHtmlPath('D:\\a\\index.HTM'), true);
+  assert.equal(fileMenu.isHtmlPath('D:\\a\\AGY-Pet.exe'), false);
+  assert.equal(fileMenu.extractFileUriFromTarget(fiberChip)?.uri, 'file:///D:/work/preview.htm#L12');
+
+  const inst = fileMenu.create({
+    getCfg: () => ({ fileContextMenu: true, binding: '__agClaudeStyleSetting' }),
+    getUi: () => ({}),
+    isDestroyed: () => false,
+  });
+
+  // 1. Right-click HTML link: must include open-browser AND reveal
+  let prevented = false;
+  docListeners.contextmenu({
+    target: htmlLink,
+    clientX: 100,
+    clientY: 120,
+    preventDefault() { prevented = true; },
+    stopPropagation() {},
+    stopImmediatePropagation() {},
+  });
+  assert.equal(prevented, true);
+  const htmlMenu = body.querySelector('.ag-cs-file-menu');
+  assert.ok(htmlMenu);
+  const htmlOpenBrowserBtn = htmlMenu.querySelector('[data-file-action="open-browser"]');
+  const htmlRevealBtn = htmlMenu.querySelector('[data-file-action="reveal"]');
+  assert.ok(htmlOpenBrowserBtn, 'HTML file menu must have open-browser option');
+  assert.ok(htmlRevealBtn, 'HTML file menu must have reveal option');
+  htmlOpenBrowserBtn.dispatch('click');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sentActions.at(-1).value.type, 'file.openBrowser');
+
+  // 2. Right-click non-HTML (.exe) link: must have reveal, must NOT have open-browser
+  docListeners.contextmenu({
+    target: exeLink,
+    clientX: 100,
+    clientY: 120,
+    preventDefault() {},
+    stopPropagation() {},
+    stopImmediatePropagation() {},
+  });
+  const exeMenu = body.querySelector('.ag-cs-file-menu');
+  assert.ok(exeMenu);
+  assert.equal(exeMenu.querySelector('[data-file-action="open-browser"]'), null);
+  const exeRevealBtn = exeMenu.querySelector('[data-file-action="reveal"]');
+  assert.ok(exeRevealBtn);
+  exeRevealBtn.dispatch('click');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sentActions.at(-1).value.type, 'file.reveal');
+  assert.equal(sentActions.at(-1).value.uri, 'file:///D:/work/AGY-Pet.exe');
+
+  inst.destroy();
+  assert.equal(body.querySelector('.ag-cs-file-menu'), null);
+  assert.equal(docListeners.contextmenu, undefined);
+});
+
+test('Antigravity 2.38.0 compatibility: virtualized sidebar preserves layout, style hides duplicate context ring, and runtime handles 2.38.0 attributes', () => {
+  const sidebarCode = fs.readFileSync(path.resolve('sidebar-polish.js'), 'utf8');
+  assert.ok(sidebarCode.includes("mode: 'virtual'"), 'sidebar-polish must handle TanStack Virtual rows');
+  const styleCss = fs.readFileSync(path.resolve('style.css'), 'utf8');
+  assert.ok(
+    styleCss.includes('[data-testid="context-usage-indicator"]'),
+    'style.css must hide duplicate 2.38.0 native context-usage-indicator when ag-cs-context-ring is mounted'
+  );
+  assert.ok(
+    styleCss.includes('[data-ag-cs-sb-folded="1"]:not([data-index])'),
+    'style.css must never display:none virtualized [data-index] rows'
+  );
+  assert.ok(
+    styleCss.includes('[data-testid^="sidebar-agent-row-"]'),
+    'style.css must polish 2.38.0 sidebar-agent-row items'
+  );
+
+  // Simulate virtualized sidebar DOM in vm
+  const makeEl = (tag, attrs = {}, children = []) => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      tagName: tag.toUpperCase(),
+      children: [],
+      parentElement: null,
+      textContent: '',
+      getAttribute: (k) => (map.has(k) ? map.get(k) : null),
+      setAttribute: (k, v) => map.set(k, String(v)),
+      removeAttribute: (k) => map.delete(k),
+      hasAttribute: (k) => map.has(k),
+      matches(sel) {
+        return sel.split(',').some((s) => {
+          const part = s.trim();
+          if (part === '[data-index]') return map.has('data-index');
+          if (part === 'button[data-testid="project-header"]') {
+            return el.tagName === 'BUTTON' && map.get('data-testid') === 'project-header';
+          }
+          if (part === '[data-testid="conversation-row-sidebar"]') {
+            return map.get('data-testid') === 'conversation-row-sidebar';
+          }
+          if (part === '[data-testid^="sidebar-agent-row-"]') {
+            return String(map.get('data-testid') || '').startsWith('sidebar-agent-row-');
+          }
+          if (part === '[data-testid="conversation-list-sidebar"]') {
+            return map.get('data-testid') === 'conversation-list-sidebar';
+          }
+          if (part === '[data-sidebar-section-id]') return map.has('data-sidebar-section-id');
+          if (part === '[data-testid="sidebar-navigation-items"]') {
+            return map.get('data-testid') === 'sidebar-navigation-items';
+          }
+          return false;
+        });
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) {
+          if (cur.matches && cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelector(sel) {
+        return el.querySelectorAll(sel)[0] || null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children) {
+            if (c.matches && c.matches(sel)) out.push(c);
+            else if (sel.includes('data-sidebar-section-id=')) {
+              const m = /\[data-sidebar-section-id="([^"]+)"\]/.exec(sel);
+              if (m && c.getAttribute('data-sidebar-section-id') === m[1]) out.push(c);
+            }
+            walk(c);
+          }
+        };
+        walk(el);
+        return out;
+      },
+    };
+    for (const c of children) {
+      c.parentElement = el;
+      el.children.push(c);
+    }
+    return el;
+  };
+
+  const hdrBtn = makeEl('button', { 'data-testid': 'project-header' });
+  const vHeaderWrap = makeEl(
+    'div',
+    { 'data-index': '0', 'data-sidebar-section-drop-id': 'proj-1', style: 'position: absolute; top: 0; transform: translateY(0px)' },
+    [hdrBtn]
+  );
+  const convoRow = makeEl('div', {
+    'data-testid': 'conversation-row-sidebar',
+    'data-cascade-id': 'cid-238',
+    'data-selected': 'true',
+  });
+  const vRowWrap = makeEl(
+    'div',
+    {
+      'data-index': '1',
+      'data-sidebar-section-id': 'proj-1',
+      'data-sidebar-row-id': 'cid-238',
+      style: 'position: absolute; top: 0; transform: translateY(32px)',
+    },
+    [convoRow]
+  );
+  const emptyWrap = makeEl('div', {
+    'data-index': '2',
+    'data-sidebar-section-drop-id': 'proj-empty',
+    style: 'position: absolute; top: 0; transform: translateY(64px)',
+  });
+  emptyWrap.textContent = 'No conversations yet';
+  const vInner = makeEl('div', { style: 'height: 100px' }, [vHeaderWrap, vRowWrap, emptyWrap]);
+  const vList = makeEl('div', { 'data-testid': 'conversation-list-sidebar' }, [vInner]);
+
+  const sandbox = {
+    globalThis: {},
+    window: null,
+    document: {
+      querySelector: (s) => (s === '[data-testid="conversation-list-sidebar"]' ? vList : null),
+      querySelectorAll: (s) => vList.querySelectorAll(s),
+    },
+    location: { pathname: '/c/cid-238' },
+    module: { exports: {} },
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(sidebarCode, sandbox);
+  const inst = sandbox.module.exports.create({
+    getCfg: () => ({ sidebarRestyle: true, sidebarFoldEmpty: true }),
+    isDestroyed: () => false,
+  });
+  inst.sync();
+
+  assert.equal(vHeaderWrap.getAttribute('data-ag-cs-sb-has-active'), '1');
+  assert.equal(vHeaderWrap.getAttribute('data-ag-cs-sb-has-convos'), '1');
+  assert.equal(convoRow.getAttribute('data-ag-cs-sb-active'), '1');
+  assert.equal(emptyWrap.getAttribute('data-ag-cs-sb-folded'), null);
+  assert.equal(vRowWrap.getAttribute('data-ag-cs-sb-children'), null);
+  inst.destroy();
+});
+
+
 
 

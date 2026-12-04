@@ -6,7 +6,7 @@ const path = require('path');
 const { execFileSync, spawn } = require('child_process');
 
 const STYLE_ID = 'ag-claude-style-css';
-const PLUGIN_VERSION = '2.0.0';
+const PLUGIN_VERSION = '2.1.0';
 const SETTING_BINDING = '__agClaudeStyleSetting';
 const STARTUP_GRACE_SECONDS = 90;
 const IS_MAC = process.platform === 'darwin';
@@ -46,6 +46,9 @@ const DEFAULT_CONFIG = {
   smoothCaret: true,
   sidebarRestyle: true,
   sidebarCompact: false,
+  sidebarFoldEmpty: true,
+  fileContextMenu: true,
+  htmlBrowser: 'ego',
   placeholderStyle: 'studio',
   autoRelaunchWithCdp: true,
   exitOnHostClose: false,
@@ -76,6 +79,9 @@ const CONFIG_VALIDATORS = {
   smoothCaret: 'boolean',
   sidebarRestyle: 'boolean',
   sidebarCompact: 'boolean',
+  sidebarFoldEmpty: 'boolean',
+  fileContextMenu: 'boolean',
+  htmlBrowser: ['ego', 'system'],
   placeholderStyle: ['studio', 'host'],
   autoRelaunchWithCdp: 'boolean',
   exitOnHostClose: 'boolean',
@@ -148,7 +154,14 @@ function isInjectableTarget(t) {
   const url = typeof t.url === 'string' ? t.url : '';
   const lowerUrl = url.toLowerCase();
   if (lowerUrl.startsWith('devtools://') || lowerUrl.startsWith('data:')) return false;
-  if (t.type === 'page') return true;
+  if (t.type === 'page') {
+    return (
+      lowerUrl.startsWith('http://') ||
+      lowerUrl.startsWith('https://') ||
+      lowerUrl.startsWith('file://') ||
+      lowerUrl.startsWith('vscode-file://')
+    );
+  }
   if (t.type === 'iframe' && lowerUrl.startsWith(SWARM_SIDECAR_URL_PREFIX)) return true;
   return false;
 }
@@ -266,7 +279,7 @@ function readCss() {
   return fs.readFileSync(path.join(__dirname, 'style.css'), 'utf8');
 }
 
-const RUNTIME_PARTS = ['i18n-locales.js', 'i18n-core.js', 'sidecar-core.js', 'usage-core.js', 'ripple-core.js', 'mascot-core.js', 'crab-assets.js', 'effort-core.js', 'perf-assets.js', 'ui-runtime.js'];
+const RUNTIME_PARTS = ['i18n-locales.js', 'i18n-core.js', 'sidecar-core.js', 'usage-core.js', 'ripple-core.js', 'mascot-core.js', 'crab-assets.js', 'effort-core.js', 'perf-assets.js', 'sidebar-polish.js', 'file-menu.js', 'ui-runtime.js'];
 
 function readRuntimeBundle() {
   return RUNTIME_PARTS.map((f) => fs.readFileSync(path.join(__dirname, f), 'utf8')).join('\n');
@@ -424,16 +437,27 @@ const REMOVE_EXPRESSION = `(() => {
   delete globalThis.__agCsI18nCore;
   delete globalThis.__agCsSidecarCore;
   delete globalThis.__agCsLocales;
+  delete globalThis.__agCsFeatures;
   const root = document.documentElement;
   if (root) {
     root.removeAttribute('data-ag-cs-effort-accent');
     root.removeAttribute('data-ag-cs-perf-backdrop');
     root.removeAttribute('data-ag-cs-lang');
     root.removeAttribute('data-ag-cs-cjk');
+    root.removeAttribute('data-ag-cs-sidebar');
+    root.removeAttribute('data-ag-cs-sidebar-compact');
+    root.removeAttribute('data-ag-cs-sidebar-fold-empty');
     if (root.getAttribute('data-ag-cjk') === '1') root.removeAttribute('data-ag-cjk');
   }
+  document
+    .querySelectorAll('[data-ag-cs-sb-group], [data-ag-cs-sb-header], [data-ag-cs-sb-children], [data-ag-cs-sb-empty], [data-ag-cs-sb-empty-row], [data-ag-cs-sb-empty-body], [data-ag-cs-sb-folded], [data-ag-cs-sb-has-convos], [data-ag-cs-sb-has-active], [data-ag-cs-sb-active], [data-ag-cs-sb-peek], [data-ag-cs-sb-nav-active]')
+    .forEach((el) => {
+      for (const a of ['data-ag-cs-sb-group', 'data-ag-cs-sb-header', 'data-ag-cs-sb-children', 'data-ag-cs-sb-empty', 'data-ag-cs-sb-empty-row', 'data-ag-cs-sb-empty-body', 'data-ag-cs-sb-folded', 'data-ag-cs-sb-has-convos', 'data-ag-cs-sb-has-active', 'data-ag-cs-sb-active', 'data-ag-cs-sb-peek', 'data-ag-cs-sb-nav-active']) {
+        el.removeAttribute(a);
+      }
+    });
   const nodes = document.querySelectorAll(
-    'style#${STYLE_ID}, style#ag-token-hud-style, .ag-cs-home-panel-seat, .ag-cs-ripple-host, .ag-cs-ripple-canvas, .ag-cs-crab, .ag-cs-neko-menu, .ag-cs-inline-stats, .ag-cs-context-ring, .ag-cs-quota-ring, .ag-cs-ctx-popover, .ag-cs-effort-popover, .ag-cs-perf-backdrop, .ag-cs-smooth-caret, .ag-cs-turn-bar, .ag-cs-hud-top-bar, .ag-cs-hud-bottom-bar, .ag-cs-hud-rim-progress, .ag-cs-hud-footer-chip, #ag-cs-settings-sec, .ag-th-top-bar, .ag-th-bottom-bar, .ag-th-rim-progress, .ag-th-footer-chip, .ag-th-popover, .ag-th-turn-bar, .ag-th-reopen-pill'
+    'style#${STYLE_ID}, style#ag-token-hud-style, .ag-cs-home-panel-seat, .ag-cs-ripple-host, .ag-cs-ripple-canvas, .ag-cs-crab, .ag-cs-neko-menu, .ag-cs-file-menu, .ag-cs-action-toast, .ag-cs-inline-stats, .ag-cs-context-ring, .ag-cs-quota-ring, .ag-cs-ctx-popover, .ag-cs-effort-popover, .ag-cs-perf-backdrop, .ag-cs-smooth-caret, .ag-cs-turn-bar, .ag-cs-hud-top-bar, .ag-cs-hud-bottom-bar, .ag-cs-hud-rim-progress, .ag-cs-hud-footer-chip, #ag-cs-settings-sec, .ag-th-top-bar, .ag-th-bottom-bar, .ag-th-rim-progress, .ag-th-footer-chip, .ag-th-popover, .ag-th-turn-bar, .ag-th-reopen-pill'
   );
   nodes.forEach((n) => n.remove());
   return { removed: nodes.length };
@@ -1166,25 +1190,23 @@ async function ensureAntigravityWithCdp(opts = {}) {
   return { ok: false, action: 'executable-not-found' };
 }
 
-async function relaunchAntigravityWithCdp(opts = {}) {
+async function closeAntigravityGracefully(opts = {}) {
   const waitMs = Number.isInteger(opts.waitMs) && opts.waitMs > 0 ? opts.waitMs : 8000;
+  const forceKillOnTimeout = opts.forceKillOnTimeout === true;
   const detectFn = typeof opts.detectProcess === 'function' ? opts.detectProcess : detectAntigravityProcess;
-  const resolveRunningFn =
-    typeof opts.resolveRunningPath === 'function' ? opts.resolveRunningPath : resolveRunningAntigravityPath;
-  const findExeFn = typeof opts.findExecutable === 'function' ? opts.findExecutable : findAntigravityExecutable;
-  const launchFn = typeof opts.launch === 'function' ? opts.launch : launchAntigravityWithCdp;
   const removePortFileFn =
     typeof opts.removePortFile === 'function' ? opts.removePortFile : removeStalePortFile;
   const killFn =
     typeof opts.terminate === 'function'
       ? opts.terminate
-      : (pids) => {
+      : (pids, force = false) => {
           if (IS_WIN) {
             const validWinPids = Array.isArray(pids) ? pids.filter((p) => Number.isInteger(p) && p > 0 && p !== process.pid) : [];
+            const forceArgs = force ? ['/F'] : [];
             if (validWinPids.length > 0) {
               for (const pid of validWinPids) {
                 try {
-                  execFileSync('taskkill', ['/PID', String(pid), '/T'], {
+                  execFileSync('taskkill', ['/PID', String(pid), '/T', ...forceArgs], {
                     timeout: 4000,
                     windowsHide: true,
                     stdio: 'ignore',
@@ -1192,7 +1214,7 @@ async function relaunchAntigravityWithCdp(opts = {}) {
                 } catch {}
               }
             } else {
-              execFileSync('taskkill', ['/IM', 'Antigravity.exe'], {
+              execFileSync('taskkill', ['/IM', 'Antigravity.exe', ...forceArgs], {
                 timeout: 4000,
                 windowsHide: true,
                 stdio: 'ignore',
@@ -1202,12 +1224,50 @@ async function relaunchAntigravityWithCdp(opts = {}) {
             for (const pid of pids) {
               if (pid > 0 && pid !== process.pid) {
                 try {
-                  process.kill(pid, 'SIGTERM');
+                  process.kill(pid, force ? 'SIGKILL' : 'SIGTERM');
                 } catch {}
               }
             }
           }
         };
+
+  const initialProc = detectFn();
+  const initialPids = Array.isArray(initialProc?.pids) ? initialProc.pids : [];
+  if (initialProc?.running) {
+    try {
+      killFn(initialPids, false);
+    } catch {}
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline) {
+      if (!detectFn().running) break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    if (detectFn().running && forceKillOnTimeout) {
+      try {
+        const rest = detectFn();
+        killFn(Array.isArray(rest?.pids) ? rest.pids : initialPids, true);
+      } catch {}
+      const kDeadline = Date.now() + 3000;
+      while (Date.now() < kDeadline) {
+        if (!detectFn().running) break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+    }
+    if (detectFn().running) {
+      return { closed: false, reason: 'still-running' };
+    }
+  }
+  removePortFileFn();
+  await new Promise((r) => setTimeout(r, 350));
+  return { closed: true };
+}
+
+async function relaunchAntigravityWithCdp(opts = {}) {
+  const detectFn = typeof opts.detectProcess === 'function' ? opts.detectProcess : detectAntigravityProcess;
+  const resolveRunningFn =
+    typeof opts.resolveRunningPath === 'function' ? opts.resolveRunningPath : resolveRunningAntigravityPath;
+  const findExeFn = typeof opts.findExecutable === 'function' ? opts.findExecutable : findAntigravityExecutable;
+  const launchFn = typeof opts.launch === 'function' ? opts.launch : launchAntigravityWithCdp;
 
   const initialProc = detectFn();
   const initialPids = Array.isArray(initialProc?.pids) ? initialProc.pids : [];
@@ -1219,20 +1279,10 @@ async function relaunchAntigravityWithCdp(opts = {}) {
     return { relaunched: false, reason: 'executable-not-found' };
   }
 
-  try {
-    killFn(initialPids);
-  } catch {}
-
-  const deadline = Date.now() + waitMs;
-  while (Date.now() < deadline) {
-    if (!detectFn().running) break;
-    await new Promise((r) => setTimeout(r, 200));
+  const closeRes = await closeAntigravityGracefully(opts);
+  if (!closeRes.closed) {
+    return { relaunched: false, reason: closeRes.reason || 'still-running' };
   }
-  if (detectFn().running) {
-    return { relaunched: false, reason: 'still-running' };
-  }
-  removePortFileFn();
-  await new Promise((r) => setTimeout(r, 350));
   const launched = launchFn({ ...opts, appPath: resolvedPath });
   return { relaunched: launched, reason: launched ? 'ok' : 'executable-not-found' };
 }
@@ -1254,6 +1304,238 @@ function formatCdpUnavailableMessage({ running, port }) {
     return `端口 ${port} 无响应：Antigravity 可能未运行。请通过带参方式启动：${launchHint}`;
   }
   return `未找到调试端口文件，Antigravity 未运行: ${PORT_FILE}。如使用 Antigravity 2.33.0+，请使用 ${launchHint}`;
+}
+
+function resolveLocalFilePath(rawUri = '', { platform = process.platform } = {}) {
+  const input = String(rawUri || '').trim();
+  if (!input) throw new Error('路径为空');
+  const lineColRe = /#(?:L?\d+(?::C?\d+)?(?:-L?\d+(?::C?\d+)?)?)$/i;
+  let fsPath = '';
+  if (/^file:\/\//i.test(input)) {
+    const qIdx = input.indexOf('?');
+    const preQuery = qIdx >= 0 ? input.slice(0, qIdx) : input;
+    const withoutAnchor = preQuery.replace(lineColRe, '');
+    const encodedHash = withoutAnchor.replace(/#/g, '%23');
+    let parsed;
+    try {
+      parsed = new URL(encodedHash);
+    } catch {
+      throw new Error('无效的 file:// URI');
+    }
+    if (parsed.protocol !== 'file:') {
+      throw new Error('仅支持本地 file:// URI 或绝对路径');
+    }
+    const host = String(parsed.hostname || '').trim().toLowerCase();
+    if (!['', 'localhost', '127.0.0.1', '[::1]', '::1'].includes(host)) {
+      throw new Error(`已拒绝非本地路径主机: ${host}`);
+    }
+    let p = decodeURIComponent(parsed.pathname || '');
+    if (/^\/[a-zA-Z]:(?:\/|$)/.test(p)) p = p.slice(1);
+    fsPath = platform === 'win32' ? p.replace(/\//g, '\\') : p;
+  } else if (/^(?:\\\\|\/\/)/.test(input)) {
+    throw new Error('不支持 UNC 网络路径');
+  } else if (/^[a-zA-Z]:[\\/]/.test(input) || (platform !== 'win32' && input.startsWith('/')) || path.isAbsolute(input)) {
+    fsPath = input.replace(lineColRe, '');
+  } else {
+    throw new Error('仅支持本地绝对路径或 file:// URI');
+  }
+  if (/[\x00-\x1f\x7f]/.test(fsPath)) {
+    throw new Error('路径包含非法控制字符');
+  }
+  return platform === 'win32' ? path.win32.resolve(fsPath) : path.posix.resolve(fsPath);
+}
+
+function buildBrowserArgs(templateArgs = [], fileUrl = '') {
+  const cleanUrl = String(fileUrl || '').replace(/ /g, '%20').replace(/"/g, '%22');
+  const args = Array.isArray(templateArgs) ? [...templateArgs] : [];
+  let replaced = false;
+  const out = args.map((raw) => {
+    const a = String(raw || '');
+    if (a === '%1' || a === '%L' || a === '%l' || a === '"%1"' || a === '"%L"' || a === '"%l"') {
+      replaced = true;
+      return cleanUrl;
+    }
+    if (/["']?%[1Ll]["']?/i.test(a)) {
+      replaced = true;
+      return a.replace(/["']?%[1Ll]["']?/gi, cleanUrl);
+    }
+    return a;
+  });
+  if (!replaced) out.push(cleanUrl);
+  return out;
+}
+
+function getWinEgoBrowserCommand() {
+  if (!IS_WIN) return null;
+  const regKeys = [
+    'HKCR\\egoliteHTM\\shell\\open\\command',
+    'HKCR\\ego-lite\\shell\\open\\command',
+    'HKCU\\Software\\Clients\\StartMenuInternet\\ego lite\\shell\\open\\command',
+    'HKLM\\Software\\Clients\\StartMenuInternet\\ego lite\\shell\\open\\command',
+  ];
+  for (const regKey of regKeys) {
+    try {
+      const out = execFileSync('reg', ['query', regKey, '/ve'], {
+        encoding: 'utf8',
+        timeout: 2500,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const m = /REG_\w+\s+(.+)/i.exec(out);
+      if (m && m[1]) {
+        const parts = splitCommandArgs(m[1].trim());
+        if (parts.length && parts[0] && fs.existsSync(parts[0])) {
+          return { exe: parts[0], args: parts.slice(1) };
+        }
+      }
+    } catch {}
+  }
+  const roots = [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA].filter(Boolean);
+  for (const r of roots) {
+    for (const rel of ['Citro Labs\\ego lite\\Application\\ego.exe', 'Programs\\ego lite\\Application\\ego.exe']) {
+      const cand = path.join(r, rel);
+      if (fs.existsSync(cand)) return { exe: cand, args: ['--single-argument', '%1'] };
+    }
+  }
+  return null;
+}
+
+function getWinDefaultBrowserCommand() {
+  if (!IS_WIN) return null;
+  let progId = '';
+  for (const scheme of ['https', 'http']) {
+    try {
+      const out = execFileSync('reg', [
+        'query',
+        `HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\${scheme}\\UserChoice`,
+        '/v',
+        'ProgId',
+      ], { encoding: 'utf8', timeout: 2500, stdio: ['ignore', 'pipe', 'ignore'] });
+      const m = /ProgId\s+REG_\w+\s+(.+)/i.exec(out);
+      if (m && m[1]) {
+        progId = m[1].trim();
+        break;
+      }
+    } catch {}
+  }
+  if (!progId) return null;
+  try {
+    const out = execFileSync('reg', ['query', `HKCR\\${progId}\\shell\\open\\command`, '/ve'], {
+      encoding: 'utf8',
+      timeout: 2500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const m = /REG_\w+\s+(.+)/i.exec(out);
+    if (!m || !m[1]) return null;
+    const rawCmd = m[1].trim();
+    const parts = splitCommandArgs(rawCmd);
+    if (!parts.length) return null;
+    const exe = parts[0];
+    if (!exe || !fs.existsSync(exe)) return null;
+    return { exe, args: parts.slice(1) };
+  } catch {
+    return null;
+  }
+}
+
+function executeFileAction({ type, uri, htmlBrowser } = {}) {
+  try {
+    const act = String(type || '').trim();
+    const localPath = resolveLocalFilePath(uri);
+    if (!fs.existsSync(localPath)) {
+      return { ok: false, error: `文件或目录不存在: ${localPath}` };
+    }
+    const isDir = fs.statSync(localPath).isDirectory();
+    if (act === 'file.reveal') {
+      if (IS_MAC) {
+        const ch = spawn('/usr/bin/open', ['-R', localPath], { detached: true, stdio: 'ignore' });
+        ch.unref();
+      } else if (IS_WIN) {
+        const norm = localPath.replace(/^([a-z]):/, (_, d) => `${d.toUpperCase()}:`);
+        const isRoot = /^[A-Z]:[\\/]?$/.test(norm);
+        const clean = isRoot ? norm : norm.replace(/\\+$/, '').replace(/"/g, '');
+        const args = isRoot || isDir ? [clean] : [`/select,"${clean}"`];
+        const ch = spawn('explorer.exe', args, {
+          detached: true,
+          stdio: 'ignore',
+          windowsVerbatimArguments: true,
+          windowsHide: false,
+        });
+        ch.unref();
+      } else {
+        const dir = isDir ? localPath : path.dirname(localPath);
+        const ch = spawn('xdg-open', [dir], { detached: true, stdio: 'ignore' });
+        ch.unref();
+      }
+      return { ok: true, path: localPath };
+    }
+    if (act === 'file.openBrowser') {
+      const fileUrl = require('node:url').pathToFileURL(localPath).href;
+      const browserPref = String(htmlBrowser || readConfig().htmlBrowser || 'ego').trim().toLowerCase();
+      if (IS_WIN) {
+        const browser = (browserPref !== 'system' && getWinEgoBrowserCommand()) || getWinDefaultBrowserCommand();
+        if (browser) {
+          const args = buildBrowserArgs(browser.args, fileUrl);
+          const ch = spawn(browser.exe, args, { detached: true, stdio: 'ignore', windowsHide: false });
+          ch.unref();
+          return { ok: true, path: localPath };
+        }
+        execFileSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', 'Start-Process -FilePath $env:AGY_FILE_PATH'], {
+          timeout: 5000,
+          windowsHide: true,
+          env: { ...process.env, AGY_FILE_PATH: fileUrl },
+        });
+        return { ok: true, path: localPath };
+      }
+      if (IS_MAC) {
+        const egoApp = browserPref !== 'system'
+          ? ['/Applications/ego lite.app', '/Applications/ego.app'].find((p) => fs.existsSync(p))
+          : null;
+        const openArgs = egoApp ? ['-a', egoApp, fileUrl] : [fileUrl];
+        const ch = spawn('/usr/bin/open', openArgs, { detached: true, stdio: 'ignore' });
+        ch.unref();
+        return { ok: true, path: localPath };
+      }
+      const ch = spawn('xdg-open', [fileUrl], { detached: true, stdio: 'ignore' });
+      ch.unref();
+      return { ok: true, path: localPath };
+    }
+    if (act === 'file.open') {
+      if (IS_MAC) {
+        const ch = spawn('/usr/bin/open', [localPath], { detached: true, stdio: 'ignore' });
+        ch.unref();
+      } else if (IS_WIN) {
+        const ch = spawn('explorer.exe', [localPath], { detached: true, stdio: 'ignore', windowsHide: false });
+        ch.unref();
+      } else {
+        const ch = spawn('xdg-open', [localPath], { detached: true, stdio: 'ignore' });
+        ch.unref();
+      }
+      return { ok: true, path: localPath };
+    }
+    if (act === 'file.copy') {
+      if (IS_MAC) {
+        execFileSync('/usr/bin/osascript', [
+          '-e',
+          'on run argv\nset the clipboard to (POSIX file (item 1 of argv))\nend run',
+          '--',
+          localPath,
+        ], { timeout: 5000 });
+        return { ok: true, path: localPath };
+      }
+      if (IS_WIN) {
+        execFileSync('pwsh', ['-STA', '-NoProfile', '-NonInteractive', '-Command', 'Set-Clipboard -LiteralPath $env:AGY_FILE_PATH'], {
+          timeout: 5000,
+          windowsHide: true,
+          env: { ...process.env, AGY_FILE_PATH: localPath },
+        });
+        return { ok: true, path: localPath };
+      }
+      return { ok: false, error: '当前平台暂不支持直接复制文件对象' };
+    }
+    return { ok: false, error: `不支持的文件操作: ${act}` };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
 }
 
 module.exports = {
@@ -1290,6 +1572,7 @@ module.exports = {
   removeStalePortFile,
   activateAntigravityWindow,
   launchAntigravityWithCdp,
+  closeAntigravityGracefully,
   relaunchAntigravityWithCdp,
   ensureAntigravityWithCdp,
   formatCdpUnavailableMessage,
@@ -1301,5 +1584,8 @@ module.exports = {
   buildInjectExpression,
   buildConfigScriptExpression,
   buildRefreshExpression,
+  resolveLocalFilePath,
+  buildBrowserArgs,
+  executeFileAction,
   REMOVE_EXPRESSION,
 };

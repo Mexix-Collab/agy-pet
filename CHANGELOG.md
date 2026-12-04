@@ -2,6 +2,26 @@
 
 All notable changes to **AGY Pet (`agy-pet`)** (derived from `0DNANCY/agy-claude-style`) are documented in this file.
 
+## [v2.1.0] - 2026-12-04
+
+### 🔐 多账号保险箱与自动切号体系
+- **本地多账号保险箱 (`account-vault.js` / `AccountVaultHelper.cs`)**：
+  - 支持将本地 Antigravity 登录账号快照与 Windows 凭据管理器 / `state.vscdb` / 独立 OAuth 凭据统一捕获与原子切号（`close -> swap -> launch`），自动剔除串号身份项，适配 Antigravity 2.35+ 嵌套 `token` 结构与 2.37 冷启动刷新节奏。
+  - 支持双池（Gemini / Claude&GPT）配额与重置时间解析、Cockpit 本地只读同步、低额度自动切备用号、优先账号 5h 额度恢复自动切回、手动切号防误拉回冷却，以及登录/授权页自动避让与登录后自动录入快照。
+  - 桌面宠物右键新增多账号切换与自绘双池额度卡片菜单（`AccountMenuRenderer`）。
+
+### 🐾 桌面宠物交互、穿透修复与 Antigravity 2.38.0 兼容
+- **WebView2 幽灵窗穿透修复 (`DesktopNeko.cs`)**：引入 `PetHitOverlayForm` 与 `NativePetWin32.EnsureGhostWindowClickThrough`，精确锁定本进程 `msedgewebview2.exe` 顶层透明窗（`Chrome_WidgetWin_1`）施加穿透守护与坐标同步，彻底消除移动桌宠后原区域桌面文件无法点击/hover 聚焦的问题；增加 `WM_DISPLAYCHANGE` / `WM_DPICHANGED` 多屏 DPI 恢复与隐藏时暂停随机碎碎念。
+- **物理投掷与撞边反馈 (`DesktopNeko.cs` / `pet-ui.html`)**：新增投掷倾斜（`ThrowTilt`）、撞边物理反弹与惊吓动画（`CollisionAnim`）、淡色半透明玻璃进度胶囊及余额分段气泡文案。
+- **Antigravity 2.38.0 兼容与 UI 细节 (`effort-core.js` / `usage-core.js` / `sidebar-polish.js` / `style.css` / `ui-runtime.js`)**：
+  - 兼容 2.38.0 虚拟化侧边栏、中文化力度角标（如 `高`）、上下文窗口后缀剥离、`groupedModels`/`modelId` 映射与流式生成阶段实时吐字速度统计。
+  - 新增 `sidebar-polish.js` 侧边栏树形引导线与默认收起空项目（`sidebarFoldEmpty`）功能；弹窗唤起时自动让位底部小螃蟹；隐藏 2.38.0 重复原生上下文指示器。
+
+### 📂 文件右键增强菜单与稳定性加固
+- **文件右键增强菜单 (`file-menu.js` / `FileActionHelper.cs` / `main.swift`)**：在生成文件或路径链接上右键可快速通过默认浏览器（支持优先 `Ego` 浏览器 `htmlBrowser: "ego"`）打开 HTML、在资源管理器/Finder 中定位、复制文件/路径或引用到输入框。
+- **进程树与系统代理健壮性 (`CdpClient.cs` / `cdp.js` / `Program.cs`)**：支持完整进程树（含 `sidecar_sdk` / `language_server`）清理、挂起窗口检测与过期锁文件清理、剥离会话私有环境变量、实时同步 Windows 系统代理防死端口卡模型，以及 `watch.prev.log` 滚动备份；同步内置 `agy-fast` 插件至 `v0.3.4`。
+- **测试覆盖**：全平台自动化测试扩充至 **120** 项。
+
 ## [v2.0.0] - 2026-11-25 (AGY Pet Edition)
 
 ### 🐾 全新独立透明桌面宠物 & 输入框趴框伴侣

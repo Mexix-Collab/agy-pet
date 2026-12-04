@@ -83,14 +83,14 @@
 ## 🚀 快速開始
 
 > [!TIP]
-> 本 Git 儲存庫僅含輕量原始碼（約 8.6 MB）。請前往 **[Releases](https://github.com/Mexix-Collab/agy-pet/releases)** 直接下載內建 114 段透明動畫、**無需安裝 Node.js** 的 Windows 獨立安裝程式 `AGY-Pet-v2.0.0-Windows-x64.exe`。
+> 本 Git 儲存庫僅含輕量原始碼（約 8.6 MB）。請前往 **[Releases](https://github.com/Mexix-Collab/agy-pet/releases)** 直接下載內建 114 段透明動畫、**無需安裝 Node.js** 的 Windows 獨立安裝程式 `AGY-Pet-v2.1.0-Windows-x64.exe`。
 
 ```bash
 # macOS / Linux（Node.js >= 22）
 git clone https://github.com/Mexix-Collab/agy-pet.git
 cd agy-pet
 npm run managed   # 託管啟動（推薦）
-npm test          # 執行全部 97 項測試
+npm test          # 執行全部 120 項測試
 ```
 
 ---

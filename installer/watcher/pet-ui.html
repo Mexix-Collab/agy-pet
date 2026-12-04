@@ -7,6 +7,7 @@
   <style>
     :root {
       --pet-scale: 1;
+      --bubble-head: 0.74;
       --pet-font: "YouYuan", "幼圆", "Microsoft YaHei UI", "PingFang SC", "Segoe UI", sans-serif;
     }
     * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
@@ -65,11 +66,11 @@
       transition: none !important;
     }
 
-    /* 气泡锚定在 16:9 视频画框上方并留出安全呼吸间距（高空道具动画如放风筝/吹气球时自动再抬高），彻底避免遮挡 */
+    /* 气泡贴近模型头顶并压入视频画框上部，z-index 高于视频；上升类道具从气泡后方穿过 */
     #bubble-anchor {
       position: absolute;
       left: 50%;
-      bottom: calc(var(--pet-h, 180px) + var(--bubble-lift, 18px));
+      bottom: calc(var(--pet-h, 180px) * var(--bubble-head, 0.74));
       transform: translateX(-50%);
       display: flex;
       flex-direction: column;
@@ -110,6 +111,7 @@
     #whisper-bubble {
       position: relative;
       max-width: calc(286px * var(--pet-scale, 1));
+      max-height: calc(100vh - var(--pet-h, 180px) * var(--bubble-head, 0.74) - 48px);
       min-width: 68px;
       padding: calc(8px * var(--pet-scale, 1)) calc(13px * var(--pet-scale, 1));
       border-radius: calc(14px * var(--pet-scale, 1));
@@ -122,6 +124,9 @@
       text-align: center;
       white-space: pre-line;
       word-break: break-word;
+      overflow-wrap: anywhere;
+      overflow-y: auto;
+      scrollbar-width: thin;
       box-shadow: 0 4px 14px rgba(24, 18, 46, 0.14), 0 1px 3px rgba(0, 0, 0, 0.08);
     }
     #whisper-bubble::after {
@@ -297,14 +302,14 @@
     }
     .pet-score-sub { font-size: 10.5px; color: #64748b; margin-top: 2px; font-weight: 600; }
 
-    /* ── 2. 多会话任务进度深色胶囊栈（单会话单条，多会话自动优雅堆叠） ── */
+    /* ── 2. 多会话任务进度胶囊栈（配色见 2c 淡色玻璃主题） ── */
     #task-stack {
       display: none;
       flex-direction: column;
       align-items: center;
       justify-content: flex-end;
       gap: 6px;
-      max-height: calc(100vh - var(--pet-h, 180px) - var(--bubble-lift, 18px) - 8px);
+      max-height: calc(100vh - var(--pet-h, 180px) * var(--bubble-head, 0.74) - 8px);
       pointer-events: none;
     }
     #task-stack.is-on {
@@ -867,6 +872,74 @@
       text-decoration: underline;
     }
 
+    /* ── 2c. 淡色半透明玻璃主题（覆盖上方深色配色）：上升道具从卡片后方穿过时仍可淡淡透出 ── */
+    .task-card,
+    .task-card[data-agent="swarm"][data-state="thinking"],
+    .task-card[data-agent="swarm"][data-state="working"],
+    .task-card[data-agent="multi"][data-state="thinking"],
+    .task-card[data-agent="multi"][data-state="working"] {
+      background: rgba(255, 255, 255, 0.58);
+      color: #1e1b4b;
+      box-shadow: 0 3px 10px rgba(30, 27, 75, 0.14);
+    }
+    .task-card[data-agent="swarm"][data-state="thinking"],
+    .task-card[data-agent="swarm"][data-state="working"] { background: rgba(255, 247, 237, 0.6); }
+    .task-card[data-agent="multi"][data-state="thinking"],
+    .task-card[data-agent="multi"][data-state="working"] { background: rgba(236, 254, 255, 0.6); }
+    .task-card .task-caption { color: #6d28d9; }
+    .task-card[data-agent="swarm"] .task-caption { color: #c2410c; }
+    .task-card[data-agent="multi"] .task-caption { color: #0e7490; }
+    .task-card[data-state="done"] .task-caption { color: #047857; }
+    .task-card[data-state="error"] .task-caption { color: #b91c1c; }
+    .task-card[data-state="waiting"] .task-caption { color: #a16207; }
+    .task-agent-chip.is-swarm { background: rgba(251, 146, 60, 0.16); color: #c2410c; }
+    .task-agent-chip.is-multi { background: rgba(34, 211, 238, 0.16); color: #0e7490; }
+    .task-card .task-dot { color: #5b21b6; }
+    .task-card[data-agent="swarm"] .task-dot { color: #c2410c; }
+    .task-card[data-agent="multi"] .task-dot { color: #0e7490; }
+    .task-card[data-state="done"] .task-dot { color: #047857; }
+    .task-card[data-state="error"] .task-dot { color: #b91c1c; }
+    .task-card[data-state="waiting"] .task-dot { color: #a16207; }
+    .task-card .task-tag { background: rgba(124, 58, 237, 0.12); color: #5b21b6; }
+    .task-card[data-state="done"] .task-tag { background: rgba(16, 185, 129, 0.14); color: #047857; }
+    .task-card .task-text { color: #1e1b4b; }
+    .task-card .task-time { color: #475569; }
+    .task-card .task-btn { color: #64748b; }
+    .task-card .task-btn:hover { background: rgba(30, 27, 75, 0.08); color: #1e1b4b; }
+    .task-card .task-body { border-top-color: rgba(30, 27, 75, 0.1); }
+    .task-card.is-expanded .task-body { scrollbar-color: rgba(30, 27, 75, 0.2) transparent; }
+    .task-card.is-expanded .task-body::-webkit-scrollbar-thumb { background: rgba(30, 27, 75, 0.2); }
+    .task-card .task-head { color: #475569; }
+    .task-card .task-bar { background: rgba(30, 27, 75, 0.1); }
+    .task-card .task-step { color: #334155; }
+    .task-card .task-step.is-active { color: #6d28d9; }
+    .task-card .task-step.is-err { color: #b91c1c; }
+    .task-card .task-step.is-pending { color: #94a3b8; }
+    .task-card .task-step.is-child-head { color: #c2410c; border-top-color: rgba(30, 27, 75, 0.12); }
+    .task-card .task-step.is-child-head.is-multi { color: #0e7490; }
+    .task-card .task-step.is-child-swarm { color: #9a3412; }
+    .task-card .task-step.is-child-multi { color: #155e75; }
+    .task-card .task-link { color: #047857; }
+    .task-overflow-badge { background: rgba(255, 255, 255, 0.6); color: #4c1d95; }
+    .task-mode-orb { background: rgba(255, 255, 255, 0.62); color: #6d28d9; box-shadow: 0 2px 8px rgba(30, 27, 75, 0.16); }
+    .task-mode-orb:hover { color: #4c1d95; box-shadow: 0 3px 10px rgba(30, 27, 75, 0.22), 0 0 10px rgba(167, 139, 250, 0.5); }
+    .task-mode-orb.is-all-done { color: #047857; box-shadow: 0 2px 8px rgba(30, 27, 75, 0.16); }
+    .task-badge-item,
+    .task-badge-item[data-state],
+    .task-badge-item[data-agent][data-state] { background: rgba(255, 255, 255, 0.6); color: #6d28d9; }
+    .task-badge-item[data-agent="swarm"][data-state="thinking"],
+    .task-badge-item[data-agent="swarm"][data-state="working"] { color: #c2410c; }
+    .task-badge-item[data-agent="multi"][data-state="thinking"],
+    .task-badge-item[data-agent="multi"][data-state="working"] { color: #0e7490; }
+    .task-badge-item[data-state="done"] { color: #047857; }
+    .task-badge-item[data-state="waiting"] { color: #a16207; }
+    .task-badge-item[data-state="error"] { color: #b91c1c; }
+    .task-badge-tooltip { background: rgba(255, 255, 255, 0.88); color: #1e1b4b; box-shadow: 0 3px 10px rgba(30, 27, 75, 0.18); }
+    .task-badge-tooltip[data-agent="swarm"] { color: #c2410c; }
+    .task-badge-tooltip[data-agent="multi"] { color: #0e7490; }
+    .task-badge-tooltip[data-state="done"] { color: #047857; }
+    .task-badge-tooltip[data-state="error"] { color: #b91c1c; }
+
     @keyframes popIn {
       from { opacity: 0; transform: translateY(5px) scale(0.95); }
       to { opacity: 1; transform: translateY(0) scale(1); }
@@ -982,7 +1055,7 @@
         { name: '原地漂浮踏步', minDist: 50, maxDist: 150, leadSec: 1.0, tailSec: 1.2 },
       ],
       // 带汉字/符号的动作：朝右镜像时随机链自动跳过；手动点播时自动切回原样朝左，绝不出现倒字
-      noMirrorAnims: new Set(['是啊，吃什么', '深度思考碎碎念', '写福字', '吃Token']),
+      noMirrorAnims: new Set(['是啊，吃什么', '深度思考碎碎念', '写福字', '吃Token', '吹小喇叭']),
       categories: [
         {
           id: '小动作',
@@ -991,7 +1064,8 @@
             '悠闲哼歌', '超大伸懒腰', '原地敲击桌面互动', '原地重力下蹲压缩', '哈欠连天',
             '原地小憩沉眠', '女仆屈膝礼仪', '被吓一跳', '小幅度原地360度旋转展示',
             '偷吃零食被抓住', '用鲸鱼尾巴拍打地面', '打瞌睡被惊醒', '照镜子', '整体换装试色',
-            '轻快记录', '写代码', '摇扇纳凉', '晨间刷牙',
+            '轻快记录', '写代码', '摇扇纳凉', '晨间刷牙', '敲木鱼', '吹泡泡糖', '举哑铃', '照哈哈镜',
+            '戴墨镜', '侦探放大镜', '拧罐头',
           ],
         },
         {
@@ -1002,7 +1076,9 @@
             '玩游戏气急败坏', '玩水枪', '小提琴演奏', '蓝鲸现世', '优雅女仆舞', '轻快摇摆舞',
             '可爱宅舞', '吹气球', '动物环绕', '放风筝', '拆礼物', '变鸽子', '扑克魔术',
             '抽陀螺', '吹笛子', '蝴蝶蜜蜂环绕头顶开花', '撸猫', '凭空生花', '骑木马',
-            '三球抛接', '踢毽子', '下五子棋', '荡秋千',
+            '三球抛接', '踢毽子', '下五子棋', '荡秋千', '折纸飞机', '戴耳机嗨歌', '拆盲盒',
+            '抓娃娃', '拍立得自拍', '叠纸杯', '钓鱼', '拼拼图', '浇花开花',
+            '跳绳', '追红点', '抽幸运签', '玩毛线球', '吹小喇叭', '玩溜溜球', '转呼啦圈',
           ],
         },
         {
@@ -1011,7 +1087,8 @@
           actions: [
             '吃白饭', '大口吃零食', '吃Token', '吃早餐', '吃午餐', '吃晚餐',
             '吃冰淇淋融化', '吃大闸蟹', '吃糖葫芦', '吃长寿面', '吃西瓜', '涮火锅',
-            '期待开饭', '吃饭·碗饭', '吃饭团',
+            '期待开饭', '吃饭·碗饭', '吃饭团', '手冲咖啡', '吃酸柠檬',
+            '吃棉花糖', '厨师颠勺', '喝珍珠奶茶',
           ],
         },
         {
@@ -1220,6 +1297,11 @@
       squashRaf: 0,
       squashY: 1,
       squashX: 1,
+      tiltDeg: 0,
+      targetTiltDeg: 0,
+      tiltRaf: 0,
+      visible: true,
+      lastImpactAt: 0,
       activeMoveToken: 0,
     };
 
@@ -1235,7 +1317,27 @@
       const flip = state.facingRight ? -1 : 1;
       const sx = (state.squashX * flip).toFixed(4);
       const sy = state.squashY.toFixed(4);
-      petBody.style.transform = `scale(${sx}, ${sy})`;
+      const rot = state.tiltDeg.toFixed(2);
+      petBody.style.transform = `rotate(${rot}deg) scale(${sx}, ${sy})`;
+    }
+
+    function setBodyTilt(deg) {
+      const target = Math.max(-24, Math.min(24, Number(deg) || 0));
+      state.targetTiltDeg = Math.abs(target) < 0.35 ? 0 : target;
+      if (state.tiltRaf) return;
+      const step = () => {
+        const diff = state.targetTiltDeg - state.tiltDeg;
+        if (Math.abs(diff) < 0.18 && Math.abs(state.targetTiltDeg) < 0.18) {
+          state.tiltDeg = 0;
+          state.tiltRaf = 0;
+          applyBodyTransform();
+          return;
+        }
+        state.tiltDeg += diff * 0.28;
+        applyBodyTransform();
+        state.tiltRaf = requestAnimationFrame(step);
+      };
+      state.tiltRaf = requestAnimationFrame(step);
     }
 
     function triggerSquash(minSy = 0.68) {
@@ -1406,10 +1508,6 @@
       frontEl.classList.remove('is-front');
       state.frontIdx = backIdx;
 
-      // 高空/高举类道具动画（放风筝、吹气球、变鸽子、动物环绕等）自动抬升上方气泡，彻底避免遮挡画面顶部
-      const isTallAnim = /放风筝|吹气球|变鸽子|动物环绕|气球|风筝|魔术|跃动|跳|飞|星|抛/.test(String(name || ''));
-      document.documentElement.style.setProperty('--bubble-lift', isTallAnim ? '38px' : '18px');
-
       const actualDur = (Number.isFinite(backEl.duration) && backEl.duration > 0.5 && backEl.duration < 60)
         ? backEl.duration
         : 10.0;
@@ -1452,7 +1550,7 @@
       state.sleepDreamTimer = setTimeout(() => {
         if (state.sleepPhase !== 'sleeping') return;
         const hasTasks = state.telemetry.tasks && state.telemetry.tasks.length > 0;
-        if (state.prefs.chatterEnabled && !hasTasks) {
+        if (state.visible && !document.hidden && state.prefs.chatterEnabled && !hasTasks) {
           const line = SLEEP_DREAM_TEXTS[Math.floor(Math.random() * SLEEP_DREAM_TEXTS.length)];
           showWhisper(line, 'sleep', 5200);
         }
@@ -2250,7 +2348,7 @@
       const delay = 26000 + Math.floor(Math.random() * 26000);
       state.chatterSchedule = setTimeout(() => {
         const hasTasks = state.telemetry.tasks && state.telemetry.tasks.length > 0;
-        if (state.prefs.chatterEnabled && !state.dragging && !state.throwing && !state.telemetry.running && !hasTasks && state.sleepPhase === 'awake') {
+        if (state.visible && !document.hidden && state.prefs.chatterEnabled && !state.dragging && !state.throwing && !state.telemetry.running && !hasTasks && state.sleepPhase === 'awake') {
           const item = pickTimeAwareChatter(Math.random() < 0.72);
           showWhisper(item.text, item.meme, 5600);
           // 对齐 dsh-pet：空闲碎碎念顺带播放碎碎念专属动画（不打断正在移动）
@@ -2851,10 +2949,49 @@
         }
         syncBubbles();
       },
+      setVisible(vis) {
+        state.visible = Boolean(vis);
+        if (!state.visible) {
+          setBodyTilt(0);
+          updateHoverTooltip(false, 0, 0);
+        }
+      },
+      setTilt(deg) {
+        if (state.sleepPhase === 'sleeping' || state.sleepPhase === 'starting') {
+          setBodyTilt(0);
+          return;
+        }
+        setBodyTilt(deg);
+      },
+      onImpact(power = 0.5) {
+        const p = Math.max(0.2, Math.min(1, Number(power) || 0.5));
+        if (state.sleepPhase === 'sleeping' || state.sleepPhase === 'starting') {
+          triggerSquash(0.84);
+          return;
+        }
+        const now = Date.now();
+        if (now - state.lastImpactAt < 750) return;
+        state.lastImpactAt = now;
+        playClickSound(Math.min(0.65, 0.32 + p * 0.28));
+        triggerSquash(Math.max(0.54, 0.72 - p * 0.16));
+        const pool = ['被吓一跳', '点击回应-害羞惊讶', '点击回应-傲娇生气', '玩游戏气急败坏'];
+        const anim = pickFrom(pool, state.lastPicked);
+        if (anim) {
+          state.lastPicked = anim;
+          switchAnim(anim, true, () => {
+            if (!state.dragging && !state.throwing) advanceChain();
+          });
+        }
+        if (p >= 0.55 && state.prefs.chatterEnabled && !(state.telemetry.tasks && state.telemetry.tasks.length > 0)) {
+          const lines = ['哎呀！撞到屏幕边边啦(>_<)', '呜喵！好晕，轻点甩嘛~', '砰！安全气囊已展开✦'];
+          showWhisper(lines[Math.floor(Math.random() * lines.length)], 'oops', 3400);
+        }
+      },
       setDragging(isDrag) {
         const next = Boolean(isDrag);
         if (state.dragging === next) return;
         state.dragging = next;
+        if (!next) setBodyTilt(0);
         if (next) {
           updateHoverTooltip(false, 0, 0);
           cancelMove();
@@ -2900,6 +3037,7 @@
           document.body.classList.add('is-throwing');
         } else {
           document.body.classList.remove('is-throwing');
+          setBodyTilt(0);
           if (!state.dragging) {
             advanceChain();
           }
@@ -2946,6 +3084,17 @@
           state.lastPicked = anim;
           switchAnim(anim, true, () => advanceChain());
         }
+      },
+      updateBalanceText(usedPct, quotaSummary) {
+        const p = Number.isFinite(Number(usedPct)) && Number(usedPct) >= 0 ? Math.max(0, Math.min(100, Math.round(Number(usedPct)))) : 25;
+        const rem = Math.max(0, 100 - p);
+        const idx = p >= 100 ? 5 : Math.floor(p / 20);
+        const info = BALANCE_TIER_TEXTS[idx] || BALANCE_TIER_TEXTS[0];
+        const summaryLine = (typeof quotaSummary === 'string' && quotaSummary.trim())
+          ? quotaSummary.trim()
+          : `【当前额度】\n已用 ${p}% · 剩余 ${rem}%`;
+        const formattedHead = summaryLine.startsWith('【') ? summaryLine : `【${summaryLine}】`;
+        showWhisper(`${formattedHead}\n${info.text}`, state.sleepPhase !== 'awake' ? 'sleep' : info.meme, 6800, true);
       },
       onPoke(isTickle) {
         if (state.dragging) return;

@@ -421,6 +421,50 @@ final class WatcherApp {
                     if let kv = try? MiniJson.parseObject(payloadStr),
                        let key = kv["key"]?.stringValue,
                        let value = kv["value"] {
+                        if key == "__fileAction", let fa = value.objectValue {
+                            let reqId = fa["reqId"]?.stringValue ?? ""
+                            let faType = fa["type"]?.stringValue ?? ""
+                            let faUri = fa["uri"]?.stringValue ?? ""
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                var ok = false
+                                var errMsg = "不支持的文件操作"
+                                if let cleanPath = self.resolveLocalFilePath(faUri), FileManager.default.fileExists(atPath: cleanPath) {
+                                    if faType == "file.reveal" {
+                                        ok = self.runExternalTool("/usr/bin/open", ["-R", cleanPath])
+                                        errMsg = ok ? "" : "打开访达失败"
+                                    } else if faType == "file.openBrowser" {
+                                        let fileUrl = URL(fileURLWithPath: cleanPath).absoluteString
+                                        let cfgNow = CdpHelper.readConfig(baseDir: self.baseDir, manifest: manifestSnap)
+                                        let pref = (cfgNow["htmlBrowser"]?.stringValue ?? "ego").lowercased()
+                                        let egoApp = pref == "system" ? nil : ["/Applications/ego lite.app", "/Applications/ego.app"].first(where: {
+                                            FileManager.default.fileExists(atPath: $0)
+                                        })
+                                        let openArgs = egoApp != nil ? ["-a", egoApp!, fileUrl] : [fileUrl]
+                                        ok = self.runExternalTool("/usr/bin/open", openArgs)
+                                        errMsg = ok ? "" : "打开浏览器失败"
+                                    } else if faType == "file.open" {
+                                        ok = self.runExternalTool("/usr/bin/open", [cleanPath])
+                                        errMsg = ok ? "" : "打开文件失败"
+                                    } else if faType == "file.copy" {
+                                        ok = self.runExternalTool("/usr/bin/osascript", [
+                                            "-e", "on run argv\nset the clipboard to (POSIX file (item 1 of argv))\nend run",
+                                            "--", cleanPath
+                                        ])
+                                        errMsg = ok ? "" : "复制文件失败"
+                                    }
+                                } else {
+                                    errMsg = "文件或目录不存在"
+                                }
+                                if !reqId.isEmpty {
+                                    let replyObj: JsonValue = ok
+                                        ? .object(["ok": .bool(true)])
+                                        : .object(["ok": .bool(false), "error": .string(errMsg)])
+                                    let expr = "window.__agCsFileActionReply && window.__agCsFileActionReply(\(MiniJson.stringifyString(reqId)), \(MiniJson.stringify(replyObj, pretty: false)));"
+                                    _ = try? s.send("Runtime.evaluate", params: ["expression": .string(expr)], timeoutMs: 4000)
+                                }
+                            }
+                            return
+                        }
                         if CdpHelper.updateConfigSetting(baseDir: self.baseDir, manifest: manifestSnap, key: key, value: value) {
                             self.log("[⚙] 设置已保存: \(key) = \(MiniJson.stringify(value, pretty: false))")
                         }
@@ -769,6 +813,42 @@ final class WatcherApp {
             waitBrieflyForLock: true,
             initialLog: launchMsg
         )
+    }
+
+    private func resolveLocalFilePath(_ rawUri: String) -> String? {
+        let input = rawUri.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !input.isEmpty else { return nil }
+        if input.hasPrefix("\\\\") || input.hasPrefix("//") { return nil }
+        var fsPath = ""
+        if input.lowercased().hasPrefix("file://") {
+            let noQuery = input.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? input
+            let noAnchor = noQuery.replacingOccurrences(of: "#(?:L?\\d+(?::C?\\d+)?(?:-L?\\d+(?::C?\\d+)?)?)$", with: "", options: [.regularExpression, .caseInsensitive])
+            let encodedHash = noAnchor.replacingOccurrences(of: "#", with: "%23")
+            guard let u = URL(string: encodedHash), u.scheme?.lowercased() == "file" else { return nil }
+            let host = (u.host ?? "").lowercased()
+            if !host.isEmpty && host != "localhost" && host != "127.0.0.1" && host != "::1" { return nil }
+            fsPath = u.path
+        } else if input.hasPrefix("/") {
+            fsPath = input.replacingOccurrences(of: "#(?:L?\\d+(?::C?\\d+)?(?:-L?\\d+(?::C?\\d+)?)?)$", with: "", options: [.regularExpression, .caseInsensitive])
+        } else {
+            return nil
+        }
+        return URL(fileURLWithPath: fsPath).standardizedFileURL.path
+    }
+
+    private func runExternalTool(_ exe: String, _ args: [String]) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = args
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            return true
+        } catch {
+            return false
+        }
     }
 }
 

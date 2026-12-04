@@ -469,7 +469,21 @@ namespace AgyClaudeStyle.Watcher
                 }
 
                 File.WriteAllText(_pidFile, selfPid.ToString(), new UTF8Encoding(false));
-                try { File.WriteAllText(_logFile, "", new UTF8Encoding(false)); } catch { }
+                // 滚动备份上一次的 watch.log 至 watch.prev.log，避免重启后丢失卡死/切号现场日志
+                try
+                {
+                    if (File.Exists(_logFile))
+                    {
+                        FileInfo logFi = new FileInfo(_logFile);
+                        if (logFi.Length > 0)
+                        {
+                            string prevLog = Path.Combine(_baseDir, "watch.prev.log");
+                            try { File.Copy(_logFile, prevLog, true); } catch { }
+                        }
+                    }
+                    File.WriteAllText(_logFile, "", new UTF8Encoding(false));
+                }
+                catch { }
                 if (!string.IsNullOrEmpty(initialLog))
                 {
                     Log(initialLog);
@@ -521,6 +535,19 @@ namespace AgyClaudeStyle.Watcher
                     }
                 };
 
+                int accountSwitchingFlag = 0;
+                DateTime accountSwitchGuardUntilUtc = DateTime.MinValue;
+                object accountLock = new object();
+
+                Func<bool> isInAccountSwitchProtection = () =>
+                {
+                    if (Volatile.Read(ref accountSwitchingFlag) != 0) return true;
+                    lock (accountLock)
+                    {
+                        return DateTime.UtcNow <= accountSwitchGuardUntilUtc;
+                    }
+                };
+
                 Func<AttachedEntry, Task> watchFreshWindowStallAsync = async (ae) =>
                 {
                     if (ae == null || ae.Session == null || !ae.IsMainPage || IsTempTestDir(_baseDir)) return;
@@ -532,13 +559,19 @@ namespace AgyClaudeStyle.Watcher
                     if (!isLocalHub) return;
 
                     CdpSession sess = ae.Session;
-                    await Task.Delay(4500).ConfigureAwait(false);
-                    if (sess.IsClosed) return;
+                    await Task.Delay(5500).ConfigureAwait(false);
+                    if (sess.IsClosed || isInAccountSwitchProtection()) return;
                     string st1 = await probeWindowStateAsync(sess).ConfigureAwait(false);
                     if (st1 != "blank-spinner") return;
 
-                    await Task.Delay(1500).ConfigureAwait(false);
-                    if (sess.IsClosed) return;
+                    await Task.Delay(3000).ConfigureAwait(false);
+                    if (sess.IsClosed || isInAccountSwitchProtection()) return;
+                    try
+                    {
+                        object hObj = await sess.EvaluateAsync("String(location.hash || '')", false).ConfigureAwait(false);
+                        if ((Convert.ToString(hObj) ?? "").IndexOf("t=", StringComparison.OrdinalIgnoreCase) >= 0) return;
+                    }
+                    catch { }
                     string st2 = await probeWindowStateAsync(sess).ConfigureAwait(false);
                     if (st2 != "blank-spinner") return;
 
@@ -553,7 +586,7 @@ namespace AgyClaudeStyle.Watcher
                     }
                     if (!allowRecover) return;
 
-                    Log("[🩹] 检测到 Antigravity 首屏白屏转圈卡壳 (>6s)，尝试自动刷新恢复...");
+                    Log("[🩹] 检测到 Antigravity 首屏白屏转圈卡壳 (>8.5s)，尝试自动刷新恢复...");
                     try
                     {
                         Dictionary<string, object> reloadParams = new Dictionary<string, object>(StringComparer.Ordinal);
@@ -565,7 +598,7 @@ namespace AgyClaudeStyle.Watcher
                     for (int ri = 0; ri < 8; ri++)
                     {
                         await Task.Delay(500).ConfigureAwait(false);
-                        if (sess.IsClosed) return;
+                        if (sess.IsClosed || isInAccountSwitchProtection()) return;
                         string stAfter = await probeWindowStateAsync(sess).ConfigureAwait(false);
                         if (stAfter == "ready")
                         {
@@ -574,7 +607,7 @@ namespace AgyClaudeStyle.Watcher
                         }
                     }
 
-                    if (sess.IsClosed) return;
+                    if (sess.IsClosed || isInAccountSwitchProtection()) return;
                     string stFinal = await probeWindowStateAsync(sess).ConfigureAwait(false);
                     if (stFinal != "blank-spinner") return;
 
@@ -706,6 +739,485 @@ namespace AgyClaudeStyle.Watcher
                 };
 
                 DesktopNekoHost nekoHost = null;
+                DateTime waitingLoginCaptureUntilUtc = DateTime.MinValue;
+                DateTime lastAutoLiveBindUtc = DateTime.MinValue;
+                DateTime lastPriorityCheckUtc = DateTime.MinValue;
+                DateTime suppressAutoSwitchUntilUtc = DateTime.UtcNow.AddSeconds(25);
+                DateTime loginPageYieldUntilUtc = DateTime.MinValue;
+                DateTime lastLoginPageLogUtc = DateTime.MinValue;
+                long lastAutoSwitchAttemptMs = 0;
+                string pendingSwitchWelcome = "";
+                try { AccountVaultHelper.PruneInvalidBackupSnapshots(); } catch { }
+                if (!IsTempTestDir(_baseDir))
+                {
+                    try
+                    {
+                        string bootLiveEmail;
+                        if (AccountVaultHelper.HasValidLiveCredential(out bootLiveEmail))
+                        {
+                            AccountVaultState bootSt = AccountVaultHelper.ReadVaultState();
+                            AccountRecordInfo bootRec = null;
+                            for (int bi = 0; bi < bootSt.Accounts.Count; bi++)
+                            {
+                                if (string.Equals(bootSt.Accounts[bi].Email, bootLiveEmail, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    bootRec = bootSt.Accounts[bi];
+                                    break;
+                                }
+                            }
+                            if (bootRec == null || !bootRec.HasSnapshot || !string.Equals(bootSt.ActiveEmail, bootLiveEmail, StringComparison.OrdinalIgnoreCase))
+                            {
+                                string bootCapMsg;
+                                AccountRecordInfo capBoot = AccountVaultHelper.CaptureCurrentAccount(out bootCapMsg);
+                                if (capBoot != null)
+                                {
+                                    suppressAutoSwitchUntilUtc = DateTime.UtcNow.AddSeconds(90);
+                                    Log("[🔑] 启动时检测到当前已登录账号并优先捕获快照（已挂 90s 免自动切号保护）: " + capBoot.Email);
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                Func<Task> pushAccountsSnapshotAsync = async () =>
+                {
+                    try
+                    {
+                        if (IsTempTestDir(_baseDir)) return;
+                        Dictionary<string, object> snap = AccountVaultHelper.BuildUiSnapshotPayload(AccountVaultHelper.NowMs());
+                        List<object> accs = snap.ContainsKey("accounts") ? snap["accounts"] as List<object> : null;
+                        string actEm = snap.ContainsKey("activeEmail") ? Convert.ToString(snap["activeEmail"]) : "";
+                        if ((accs == null || accs.Count == 0) && string.IsNullOrEmpty(actEm)) return;
+                        string js = "(() => { try { if (window.__agClaudeStyle && typeof window.__agClaudeStyle.setAccountsSnapshot === 'function') window.__agClaudeStyle.setAccountsSnapshot("
+                            + MiniJson.Stringify(snap, false) + "); } catch (e) {} })()";
+                        foreach (KeyValuePair<string, AttachedEntry> kv in attached)
+                        {
+                            AttachedEntry ae = kv.Value;
+                            if (ae == null || ae.Session == null || ae.Session.IsClosed || !ae.IsMainPage) continue;
+                            try { await ae.Session.EvaluateAsync(js, false).ConfigureAwait(false); } catch { }
+                        }
+                    }
+                    catch { }
+                };
+
+                Func<Task<int>> triggerFrontendQuotaRefreshAsync = async () =>
+                {
+                    int triggered = 0;
+                    try
+                    {
+                        if (IsTempTestDir(_baseDir)) return 0;
+                        const string js = "(() => { try { if (window.__agClaudeStyle && typeof window.__agClaudeStyle.refreshQuotaNow === 'function') { window.__agClaudeStyle.refreshQuotaNow(); return 1; } } catch (e) {} return 0; })()";
+                        foreach (KeyValuePair<string, AttachedEntry> kv in attached)
+                        {
+                            AttachedEntry ae = kv.Value;
+                            if (ae == null || ae.Session == null || ae.Session.IsClosed || !ae.IsMainPage) continue;
+                            try
+                            {
+                                object r = await ae.Session.EvaluateAsync(js, false).ConfigureAwait(false);
+                                if (Convert.ToString(r) == "1") triggered++;
+                            }
+                            catch { }
+                        }
+                    }
+                    catch { }
+                    return triggered;
+                };
+
+                Func<string, string, Task> handleAccountActionAsync = null;
+                handleAccountActionAsync = async (action, arg) =>
+                {
+                    try
+                    {
+                        if (action == "capture")
+                        {
+                            string msg;
+                            AccountRecordInfo rec = AccountVaultHelper.CaptureCurrentAccount(out msg);
+                            Log("[🔑] " + msg);
+                            if (nekoHost != null) nekoHost.ShowNotice(msg, rec != null ? "ciallo" : "oops");
+                            await pushAccountsSnapshotAsync().ConfigureAwait(false);
+                        }
+                        else if (action == "syncCockpit")
+                        {
+                            int cnt = AccountVaultHelper.SyncFromCockpitLocal();
+                            string msg = cnt > 0
+                                ? string.Format("🔄 已从 Cockpit 同步 {0} 个账号额度与重置时间", cnt)
+                                : "未检测到 Cockpit 本地账号数据";
+                            Log("[🔑] " + msg);
+                            if (nekoHost != null) nekoHost.ShowNotice(msg, cnt > 0 ? "ciallo" : "oops");
+                            await pushAccountsSnapshotAsync().ConfigureAwait(false);
+                        }
+                        else if (action == "refreshCurrentQuota")
+                        {
+                            try { AccountVaultHelper.SyncFromCockpitLocal(); } catch { }
+                            await triggerFrontendQuotaRefreshAsync().ConfigureAwait(false);
+                            await pushAccountsSnapshotAsync().ConfigureAwait(false);
+                        }
+                        else if (action == "refreshAll")
+                        {
+                            if (nekoHost != null) nekoHost.ShowNotice("🔁 正在刷新全部账号实时额度...", "ciallo");
+                            int liveTrig = await triggerFrontendQuotaRefreshAsync().ConfigureAwait(false);
+                            int n = await AccountVaultHelper.RefreshAllAccountsQuotaAsync().ConfigureAwait(false);
+                            if (liveTrig > 0)
+                            {
+                                // 等待前端实测回写一小段时间再推送最新全池快照
+                                await Task.Delay(700).ConfigureAwait(false);
+                            }
+                            string msg = n > 0
+                                ? string.Format("✅ 已联网刷新 {0} 个账号实时额度", n)
+                                : (liveTrig > 0
+                                    ? "✅ 已实时刷新当前号并同步全部备用号额度"
+                                    : "✅ 已同步本地与 Cockpit 全部账号额度");
+                            Log("[🔑] " + msg);
+                            if (nekoHost != null) nekoHost.ShowNotice(msg, "ciallo");
+                            await pushAccountsSnapshotAsync().ConfigureAwait(false);
+                        }
+                        else if (action == "toggleAutoSwitch")
+                        {
+                            AccountVaultState st = AccountVaultHelper.ReadVaultState();
+                            st.AutoSwitchEnabled = !st.AutoSwitchEnabled;
+                            AccountVaultHelper.WriteVaultState(st);
+                            string msg = st.AutoSwitchEnabled
+                                ? string.Format("⚡ 已开启：额度低于 {0}% 时自动切号", st.AutoSwitchThresholdPct)
+                                : "⏸ 已关闭：额度自动切号";
+                            Log("[🔑] " + msg);
+                            if (nekoHost != null) nekoHost.ShowNotice(msg, "ciallo");
+                            await pushAccountsSnapshotAsync().ConfigureAwait(false);
+                        }
+                        else if (action == "setThreshold")
+                        {
+                            int val;
+                            if (!int.TryParse(arg ?? "", out val)) val = 5;
+                            val = Math.Max(0, Math.Min(50, val));
+                            AccountVaultState st = AccountVaultHelper.ReadVaultState();
+                            st.AutoSwitchThresholdPct = val;
+                            st.AutoSwitchEnabled = true;
+                            AccountVaultHelper.WriteVaultState(st);
+                            string msg = string.Format("🎚️ 自动切号阈值已设为 ≤ {0}%", val);
+                            Log("[🔑] " + msg);
+                            if (nekoHost != null) nekoHost.ShowNotice(msg, "ciallo");
+                            await pushAccountsSnapshotAsync().ConfigureAwait(false);
+                        }
+                        else if (action == "togglePriority")
+                        {
+                            string targetEmail = (arg ?? "").Trim().ToLowerInvariant();
+                            AccountVaultState st = AccountVaultHelper.ReadVaultState();
+                            AccountRecordInfo found = null;
+                            for (int i = 0; i < st.Accounts.Count; i++)
+                            {
+                                if (string.Equals(st.Accounts[i].Email, targetEmail, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    found = st.Accounts[i];
+                                    break;
+                                }
+                            }
+                            if (found != null)
+                            {
+                                found.Priority = !found.Priority;
+                                AccountVaultHelper.WriteVaultState(st);
+                                string msg = found.Priority
+                                    ? string.Format("⭐ 已将 {0} 设为优先使用账号（5h 恢复后空闲自动切回）", found.Email)
+                                    : string.Format("已取消 {0} 的优先使用标记", found.Email);
+                                Log("[🔑] " + msg);
+                                if (nekoHost != null) nekoHost.ShowNotice(msg, "ciallo");
+                                await pushAccountsSnapshotAsync().ConfigureAwait(false);
+                            }
+                        }
+                        else if (action == "togglePriorityReturn")
+                        {
+                            AccountVaultState st = AccountVaultHelper.ReadVaultState();
+                            st.PriorityReturnEnabled = !st.PriorityReturnEnabled;
+                            AccountVaultHelper.WriteVaultState(st);
+                            string msg = st.PriorityReturnEnabled
+                                ? "🔁 已开启：优先账号 5h 恢复后空闲自动切回"
+                                : "⏸ 已关闭：优先账号恢复自动切回（仅耗尽切号时优先）";
+                            Log("[🔑] " + msg);
+                            if (nekoHost != null) nekoHost.ShowNotice(msg, "ciallo");
+                            await pushAccountsSnapshotAsync().ConfigureAwait(false);
+                        }
+                        else if (action == "requestList" || action == "pushSnapshot")
+                        {
+                            if (action == "requestList")
+                            {
+                                try { AccountVaultHelper.SyncFromCockpitLocal(); } catch { }
+                            }
+                            await pushAccountsSnapshotAsync().ConfigureAwait(false);
+                        }
+                        else if (action == "autoSwitch")
+                        {
+                            AccountVaultState st = AccountVaultHelper.ReadVaultState();
+                            if (!st.AutoSwitchEnabled) return;
+
+                            // 优先检查当前真实登录账号：若刚外部切入或尚未保存过快照，先原地保存快照并暂缓自动切号（绝不把用户刚切过来的低额度号踢回老号）
+                            string liveNowEmail;
+                            if (AccountVaultHelper.HasValidLiveCredential(out liveNowEmail))
+                            {
+                                AccountRecordInfo liveRec = null;
+                                for (int li = 0; li < st.Accounts.Count; li++)
+                                {
+                                    if (string.Equals(st.Accounts[li].Email, liveNowEmail, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        liveRec = st.Accounts[li];
+                                        break;
+                                    }
+                                }
+                                bool isNewOrExternal = liveRec == null || !liveRec.HasSnapshot || !string.Equals(st.ActiveEmail, liveNowEmail, StringComparison.OrdinalIgnoreCase);
+                                if (isNewOrExternal)
+                                {
+                                    string capMsg;
+                                    AccountRecordInfo saved = AccountVaultHelper.CaptureCurrentAccount(out capMsg);
+                                    lock (accountLock)
+                                    {
+                                        suppressAutoSwitchUntilUtc = DateTime.UtcNow.AddSeconds(90);
+                                        lastAutoSwitchAttemptMs = AccountVaultHelper.NowMs();
+                                    }
+                                    if (saved != null)
+                                    {
+                                        string holdMsg = string.Format("📸 已自动保存 {0} 的登录快照（已暂缓自动切号，可随时手动切换）", saved.Email);
+                                        Log("[🔑] " + holdMsg);
+                                        if (nekoHost != null) nekoHost.ShowNotice(holdMsg, "ciallo");
+                                        await pushAccountsSnapshotAsync().ConfigureAwait(false);
+                                    }
+                                    return;
+                                }
+                            }
+
+                            long nowMs = AccountVaultHelper.NowMs();
+                            long cooldownMs = Math.Max(30, st.AutoSwitchCooldownSec) * 1000L;
+                            lock (accountLock)
+                            {
+                                if (DateTime.UtcNow < suppressAutoSwitchUntilUtc)
+                                {
+                                    Log("[🔑] 处于启动/新切入账号保护期内，暂缓本次自动切号");
+                                    return;
+                                }
+                                if (nowMs - st.LastSwitchAtMs < cooldownMs) return;
+                                if (nowMs - lastAutoSwitchAttemptMs < 30000L) return;
+                                lastAutoSwitchAttemptMs = nowMs;
+                            }
+                            try { await AccountVaultHelper.RefreshAllAccountsQuotaAsync().ConfigureAwait(false); } catch { }
+                            st = AccountVaultHelper.ReadVaultState();
+                            long verifyNowMs = AccountVaultHelper.NowMs();
+                            // 二次核实当前账号：若刚刷新后当前号其实仍有充足额度，说明是 UI 旧状态误报，不切号
+                            AccountRecordInfo curVerifyRec = null;
+                            for (int ci = 0; ci < st.Accounts.Count; ci++)
+                            {
+                                if (string.Equals(st.Accounts[ci].Email, st.ActiveEmail, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    curVerifyRec = st.Accounts[ci];
+                                    break;
+                                }
+                            }
+                            if (curVerifyRec != null && curVerifyRec.Quota != null)
+                            {
+                                double? c5, cm5, cw, cmin, cp;
+                                long cr5, crw;
+                                bool cr5r, crwr;
+                                AccountVaultHelper.ComputeEffectiveQuota(curVerifyRec, verifyNowMs, arg ?? "", out c5, out cr5, out cr5r, out cm5, out cw, out crw, out crwr, out cmin, out cp);
+                                double curCheck = cp.HasValue ? Math.Min(cp.Value, cw.HasValue ? cw.Value : 100.0) : (cmin.HasValue ? cmin.Value : 0.0);
+                                double curFloor = Math.Max(st.AutoSwitchThresholdPct + 5.0, 10.0);
+                                if (curCheck >= curFloor)
+                                {
+                                    Log(string.Format("[🔑] 实测当前账号 {0} 仍有 {1}% 额度，取消本次自动切号", curVerifyRec.Email, Math.Round(curCheck)));
+                                    return;
+                                }
+                            }
+                            AccountRecordInfo best = AccountVaultHelper.PickBestFallbackAccount(st, verifyNowMs, arg ?? "");
+                            if (best == null)
+                            {
+                                int uncaptured = 0;
+                                for (int i = 0; i < st.Accounts.Count; i++)
+                                {
+                                    if (!st.Accounts[i].HasSnapshot && !string.Equals(st.Accounts[i].Email, st.ActiveEmail, StringComparison.OrdinalIgnoreCase)) uncaptured++;
+                                }
+                                string emptyMsg = uncaptured > 0
+                                    ? string.Format("😿 额度已低于 {0}%，但其余 {1} 个备用号尚未录入快照！请右键宠物点击「待录入」账号去登录一次", st.AutoSwitchThresholdPct, uncaptured)
+                                    : string.Format("😿 额度已低于 {0}%，且所有已录入备用账号当前也无可用额度", st.AutoSwitchThresholdPct);
+                                Log("[🔑] " + emptyMsg);
+                                if (nekoHost != null) nekoHost.ShowNotice(emptyMsg, "oops");
+                                return;
+                            }
+                            await handleAccountActionAsync("autoSwitchTo", best.Email).ConfigureAwait(false);
+                        }
+                        else if (action == "loginNew")
+                        {
+                            if (Interlocked.CompareExchange(ref accountSwitchingFlag, 1, 0) != 0)
+                            {
+                                if (nekoHost != null) nekoHost.ShowNotice("⏳ 正在执行账号切换，请稍候...", "ciallo");
+                                return;
+                            }
+                            try
+                            {
+                                lock (accountLock)
+                                {
+                                    accountSwitchGuardUntilUtc = DateTime.UtcNow.AddSeconds(40);
+                                }
+                                string exePath = CdpHelper.FindAntigravityExePath();
+                                if (string.IsNullOrEmpty(exePath))
+                                {
+                                    if (nekoHost != null) nekoHost.ShowNotice("❌ 未找到 Antigravity 可执行文件", "oops");
+                                    return;
+                                }
+                                string hintEmail = (arg ?? "").Trim();
+                                Log("[🔑] 准备登录新账号" + (string.IsNullOrEmpty(hintEmail) ? "" : " (" + hintEmail + ")") + "：保存当前快照 -> 暂隐桌宠 -> 清空登录态 -> 重启 Antigravity...");
+                                if (nekoHost != null)
+                                {
+                                    nekoHost.ResetQuotaCache();
+                                    nekoHost.SetLoginYieldMode(true);
+                                }
+                                // 主动断开旧 CDP 会话，避免关机过程中残留连接报错或干扰退出
+                                foreach (KeyValuePair<string, AttachedEntry> kv in attached)
+                                {
+                                    AttachedEntry oldAe;
+                                    if (attached.TryRemove(kv.Key, out oldAe) && oldAe != null && oldAe.Session != null)
+                                    {
+                                        try { oldAe.Session.Close(); } catch { }
+                                    }
+                                }
+                                AccountSwitchResult swRes = AccountVaultHelper.PrepareNewAccountLoginLifecycle(
+                                    () => CdpHelper.CloseAntigravityGracefully(4000, true),
+                                    () => CdpHelper.LaunchAntigravityWithCdp(exePath, 0)
+                                );
+                                lock (accountLock)
+                                {
+                                    accountSwitchGuardUntilUtc = DateTime.UtcNow.AddSeconds(40);
+                                    if (swRes.Ok) waitingLoginCaptureUntilUtc = DateTime.UtcNow.AddMinutes(5);
+                                }
+                                if (swRes.Ok)
+                                {
+                                    lock (accountLock)
+                                    {
+                                        pendingSwitchWelcome = string.IsNullOrEmpty(hintEmail)
+                                            ? "🔑 新账号登录完成后，宠物会自动永久记住该账号~"
+                                            : "🔑 已完成 " + hintEmail + " 登录录入，随时可一键切换~";
+                                    }
+                                    // 等待新实例 DevToolsActivePort 就绪（最长 8s），再解除切换态并发锁
+                                    DateTime portWaitUntil = DateTime.UtcNow.AddSeconds(8);
+                                    while (DateTime.UtcNow < portWaitUntil)
+                                    {
+                                        if (CdpHelper.ReadPort(overridePort).HasValue) break;
+                                        await Task.Delay(250).ConfigureAwait(false);
+                                    }
+                                    try { wakePollEvent.Set(); } catch { }
+                                }
+                                else if (nekoHost != null)
+                                {
+                                    nekoHost.SetLoginYieldMode(false);
+                                    nekoHost.ShowNotice("❌ 重启进入登录页失败 (" + swRes.Reason + ")", "oops");
+                                }
+                            }
+                            finally
+                            {
+                                Interlocked.Exchange(ref accountSwitchingFlag, 0);
+                            }
+                        }
+                        else if (action == "switch" || action == "autoSwitchTo")
+                        {
+                            bool isManualSwitch = (action == "switch");
+                            if (Interlocked.CompareExchange(ref accountSwitchingFlag, 1, 0) != 0)
+                            {
+                                if (nekoHost != null) nekoHost.ShowNotice("⏳ 正在执行账号切换，请稍候...", "ciallo");
+                                return;
+                            }
+                            try
+                            {
+                                lock (accountLock)
+                                {
+                                    accountSwitchGuardUntilUtc = DateTime.UtcNow.AddSeconds(40);
+                                }
+                                string targetEmail = (arg ?? "").Trim().ToLowerInvariant();
+                                string exePath = CdpHelper.FindAntigravityExePath();
+                                if (string.IsNullOrEmpty(exePath))
+                                {
+                                    if (nekoHost != null) nekoHost.ShowNotice("❌ 未找到 Antigravity 可执行文件，无法重启切号", "oops");
+                                    return;
+                                }
+                                Log("[🔑] 开始切换账号至 " + targetEmail + "（关闭 Antigravity -> 替换凭证 -> 重启）...");
+                                if (nekoHost != null)
+                                {
+                                    nekoHost.ResetQuotaCache();
+                                    nekoHost.ShowNotice("⚡ 正在关闭 Antigravity 并切换至 " + targetEmail + "...", "ciallo");
+                                }
+                                // 主动关闭并清理旧 CDP 会话，防止关闭宿主时 WebSocket 阻塞/重连竞态
+                                foreach (KeyValuePair<string, AttachedEntry> kv in attached)
+                                {
+                                    AttachedEntry oldAe;
+                                    if (attached.TryRemove(kv.Key, out oldAe) && oldAe != null && oldAe.Session != null)
+                                    {
+                                        try { oldAe.Session.Close(); } catch { }
+                                    }
+                                }
+
+                                AccountSwitchResult swRes = AccountVaultHelper.SwitchAccountWithLifecycle(
+                                    targetEmail,
+                                    () => CdpHelper.CloseAntigravityGracefully(4000, true),
+                                    () => CdpHelper.LaunchAntigravityWithCdp(exePath, 0)
+                                );
+                                if (swRes.Ok && isManualSwitch)
+                                {
+                                    // 若用户手动切去了非优先号，给予 5 分钟防拉回宽限，避免临时查看其他号立刻被拉回优先号
+                                    AccountVaultState stAfter = AccountVaultHelper.ReadVaultState();
+                                    bool targetIsPrio = false;
+                                    for (int pi = 0; pi < stAfter.Accounts.Count; pi++)
+                                    {
+                                        if (string.Equals(stAfter.Accounts[pi].Email, targetEmail, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            targetIsPrio = stAfter.Accounts[pi].Priority;
+                                            break;
+                                        }
+                                    }
+                                    if (!targetIsPrio)
+                                    {
+                                        lock (accountLock)
+                                        {
+                                            suppressAutoSwitchUntilUtc = DateTime.UtcNow.AddMinutes(5);
+                                        }
+                                    }
+                                }
+                                if (swRes.Ok)
+                                {
+                                    // 无论手动或自动切号，成功后给予至少 3 分钟防重复切号冷却（手动切非优先号维持 5 分钟）
+                                    DateTime nextSuppress = DateTime.UtcNow.AddMinutes(3);
+                                    lock (accountLock)
+                                    {
+                                        if (nextSuppress > suppressAutoSwitchUntilUtc) suppressAutoSwitchUntilUtc = nextSuppress;
+                                        accountSwitchGuardUntilUtc = DateTime.UtcNow.AddSeconds(40);
+                                        pendingSwitchWelcome = "✅ 已切换至账号 " + swRes.ActiveEmail;
+                                    }
+                                    Log("[✓] 账号切换完成并已重启 Antigravity: " + swRes.ActiveEmail);
+                                    // 等待新实例 DevToolsActivePort 就绪（最长 8s），再解除切换态，防止新进程刚启动就被后台定时器争抢
+                                    DateTime portWaitUntil = DateTime.UtcNow.AddSeconds(8);
+                                    while (DateTime.UtcNow < portWaitUntil)
+                                    {
+                                        if (CdpHelper.ReadPort(overridePort).HasValue) break;
+                                        await Task.Delay(250).ConfigureAwait(false);
+                                    }
+                                    try { wakePollEvent.Set(); } catch { }
+                                }
+                                else
+                                {
+                                    string failMsg = "❌ 切换账号失败 (" + swRes.Reason + ")";
+                                    Log("[!] " + failMsg);
+                                    if (nekoHost != null) nekoHost.ShowNotice(failMsg, "oops");
+                                }
+                            }
+                            finally
+                            {
+                                Interlocked.Exchange(ref accountSwitchingFlag, 0);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("[!] 账号调度异常: " + ex.Message);
+                    }
+                };
+
+                Action<string, string> dispatchAccountAction = (action, arg) =>
+                {
+                    Task ignoredAccTask = Task.Run(() => handleAccountActionAsync(action, arg));
+                };
+
                 if (!_noDesktop && !IsTempTestDir(_baseDir))
                 {
                     bool mascotOn = !initCfg.ContainsKey("mascot") || !string.Equals(Convert.ToString(initCfg["mascot"]), "off", StringComparison.OrdinalIgnoreCase);
@@ -717,7 +1229,8 @@ namespace AgyClaudeStyle.Watcher
                         {
                             try { CdpHelper.UpdateConfigSetting(_baseDir, manifest, "desktopPet", vis); } catch { }
                         },
-                        navigateConversation);
+                        navigateConversation,
+                        dispatchAccountAction);
                 }
 
                 string currentCodeHash;
@@ -836,6 +1349,41 @@ namespace AgyClaudeStyle.Watcher
                         entry.Url = page.Url ?? "";
                         entry.IsMainPage = string.Equals(page.Type, "page", StringComparison.OrdinalIgnoreCase) ||
                             (!string.IsNullOrEmpty(entry.Url) && !entry.Url.StartsWith("plugin://", StringComparison.OrdinalIgnoreCase));
+
+                        // 绝不向 Antigravity 登录/授权页注入脚本或汉化器，防止干扰官方登录流程，并自动让出桌宠置顶
+                        if (entry.IsMainPage && !IsTempTestDir(_baseDir))
+                        {
+                            try
+                            {
+                                const string loginProbeJs = "(() => { try { "
+                                    + "if (document.querySelector('[data-testid=\"conversation-view\"], [data-testid=\"agent-input-box\"], [data-testid=\"conversation-row-sidebar\"], [data-testid=\"home-greeting\"], [data-testid=\"new-conversation-button\"], .agy-home')) return 'app'; "
+                                    + "const t = (document.body && document.body.innerText || ''); "
+                                    + "if (/Welcome to Antigravity|Continue with Google|Use Business Account|Sign in to Antigravity|使用 Google 继续|登录遇到问题/i.test(t)) return 'login'; "
+                                    + "return 'other'; } catch (e) { return 'other'; } })()";
+                                object probeVal = await session.EvaluateAsync(loginProbeJs, false).ConfigureAwait(false);
+                                if (string.Equals(Convert.ToString(probeVal), "login", StringComparison.Ordinal))
+                                {
+                                    AttachedEntry ignLogin;
+                                    attached.TryRemove(page.Id, out ignLogin);
+                                    try { session.Close(); } catch { }
+                                    bool shouldLog = false;
+                                    lock (accountLock)
+                                    {
+                                        loginPageYieldUntilUtc = DateTime.UtcNow.AddSeconds(6);
+                                        if ((DateTime.UtcNow - lastLoginPageLogUtc).TotalSeconds >= 20.0)
+                                        {
+                                            lastLoginPageLogUtc = DateTime.UtcNow;
+                                            shouldLog = true;
+                                        }
+                                    }
+                                    if (nekoHost != null) nekoHost.SetLoginYieldMode(true);
+                                    if (shouldLog) Log("[🔑] 检测到 Antigravity 官方登录页，跳过注入并暂隐桌宠以免遮挡/干扰登录");
+                                    return;
+                                }
+                            }
+                            catch { }
+                        }
+
                         attached[page.Id] = entry;
 
                         session.OnClose = () =>
@@ -868,6 +1416,106 @@ namespace AgyClaudeStyle.Watcher
                                 catch { }
                                 return;
                             }
+                            if (string.Equals(bName, "__agCsAccountBinding", StringComparison.Ordinal))
+                            {
+                                try
+                                {
+                                    Dictionary<string, object> kvAcc = MiniJson.ParseObject((string)payloadObj);
+                                    string reqType = kvAcc.ContainsKey("type") && kvAcc["type"] != null ? Convert.ToString(kvAcc["type"]) : "";
+                                    if (string.Equals(reqType, "syncLiveQuota", StringComparison.Ordinal))
+                                    {
+                                        AccountVaultState prevSt = AccountVaultHelper.ReadVaultState();
+                                        HashSet<string> prevCaptured = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                        for (int pi = 0; pi < prevSt.Accounts.Count; pi++)
+                                        {
+                                            if (prevSt.Accounts[pi].HasSnapshot && !string.IsNullOrEmpty(prevSt.Accounts[pi].Email))
+                                                prevCaptured.Add(prevSt.Accounts[pi].Email);
+                                        }
+                                        AccountVaultHelper.UpdateAccountQuotaFromLive(kvAcc);
+                                        AccountVaultState afterSt = AccountVaultHelper.ReadVaultState();
+                                        if (!string.IsNullOrEmpty(afterSt.ActiveEmail) && !prevCaptured.Contains(afterSt.ActiveEmail))
+                                        {
+                                            int capCount = 0;
+                                            bool activeNowCaptured = false;
+                                            for (int ai = 0; ai < afterSt.Accounts.Count; ai++)
+                                            {
+                                                if (afterSt.Accounts[ai].HasSnapshot)
+                                                {
+                                                    capCount++;
+                                                    if (string.Equals(afterSt.Accounts[ai].Email, afterSt.ActiveEmail, StringComparison.OrdinalIgnoreCase))
+                                                        activeNowCaptured = true;
+                                                }
+                                            }
+                                            if (activeNowCaptured && capCount > 0)
+                                            {
+                                                string capMsg = string.Format("🎉 已自动录入账号 {0}（当前共 {1} 个可切换账号）", afterSt.ActiveEmail, capCount);
+                                                Log("[🔑] " + capMsg);
+                                                if (nekoHost != null) nekoHost.ShowNotice(capMsg, "ciallo");
+                                            }
+                                        }
+                                        Task ignoredPush = Task.Run(() => pushAccountsSnapshotAsync());
+                                    }
+                                    else if (string.Equals(reqType, "requestList", StringComparison.Ordinal))
+                                    {
+                                        dispatchAccountAction("requestList", "");
+                                    }
+                                    else if (string.Equals(reqType, "captureCurrent", StringComparison.Ordinal))
+                                    {
+                                        dispatchAccountAction("capture", "");
+                                    }
+                                    else if (string.Equals(reqType, "syncCockpit", StringComparison.Ordinal))
+                                    {
+                                        dispatchAccountAction("syncCockpit", "");
+                                    }
+                                    else if (string.Equals(reqType, "refreshAll", StringComparison.Ordinal))
+                                    {
+                                        dispatchAccountAction("refreshAll", "");
+                                    }
+                                    else if (string.Equals(reqType, "setAutoSwitch", StringComparison.Ordinal))
+                                    {
+                                        bool wantOn = kvAcc.ContainsKey("enabled") && Equals(kvAcc["enabled"], true);
+                                        AccountVaultState stAcc = AccountVaultHelper.ReadVaultState();
+                                        stAcc.AutoSwitchEnabled = wantOn;
+                                        AccountVaultHelper.WriteVaultState(stAcc);
+                                        Task ignoredPush = Task.Run(() => pushAccountsSnapshotAsync());
+                                    }
+                                    else if (string.Equals(reqType, "setThreshold", StringComparison.Ordinal))
+                                    {
+                                        string th = kvAcc.ContainsKey("threshold") && kvAcc["threshold"] != null ? Convert.ToString(kvAcc["threshold"]) : "5";
+                                        dispatchAccountAction("setThreshold", th);
+                                    }
+                                    else if (string.Equals(reqType, "togglePriority", StringComparison.Ordinal))
+                                    {
+                                        string em = kvAcc.ContainsKey("email") && kvAcc["email"] != null ? Convert.ToString(kvAcc["email"]) : "";
+                                        dispatchAccountAction("togglePriority", em);
+                                    }
+                                    else if (string.Equals(reqType, "setPriorityReturn", StringComparison.Ordinal))
+                                    {
+                                        bool wantOn = kvAcc.ContainsKey("enabled") && Equals(kvAcc["enabled"], true);
+                                        AccountVaultState stAcc = AccountVaultHelper.ReadVaultState();
+                                        stAcc.PriorityReturnEnabled = wantOn;
+                                        AccountVaultHelper.WriteVaultState(stAcc);
+                                        Task ignoredPush = Task.Run(() => pushAccountsSnapshotAsync());
+                                    }
+                                    else if (string.Equals(reqType, "loginNew", StringComparison.Ordinal))
+                                    {
+                                        string em = kvAcc.ContainsKey("email") && kvAcc["email"] != null ? Convert.ToString(kvAcc["email"]) : "";
+                                        dispatchAccountAction("loginNew", em);
+                                    }
+                                    else if (string.Equals(reqType, "switchAccount", StringComparison.Ordinal))
+                                    {
+                                        string em = kvAcc.ContainsKey("email") && kvAcc["email"] != null ? Convert.ToString(kvAcc["email"]) : "";
+                                        dispatchAccountAction("switch", em);
+                                    }
+                                    else if (string.Equals(reqType, "autoSwitchIfDepleted", StringComparison.Ordinal))
+                                    {
+                                        string grp = kvAcc.ContainsKey("activeGroup") && kvAcc["activeGroup"] != null ? Convert.ToString(kvAcc["activeGroup"]) : "";
+                                        dispatchAccountAction("autoSwitch", grp);
+                                    }
+                                }
+                                catch { }
+                                return;
+                            }
                             if (!string.Equals(bName, manifest.SettingBinding, StringComparison.Ordinal)) return;
                             try
                             {
@@ -877,6 +1525,50 @@ namespace AgyClaudeStyle.Watcher
                                 if (kv.TryGetValue("key", out kObj) && kObj is string && kv.TryGetValue("value", out vObj))
                                 {
                                     string key = (string)kObj;
+                                    if (string.Equals(key, "__fileAction", StringComparison.Ordinal))
+                                    {
+                                        Dictionary<string, object> fa = vObj as Dictionary<string, object>;
+                                        if (fa != null)
+                                        {
+                                            string reqId = fa.ContainsKey("reqId") && fa["reqId"] != null ? Convert.ToString(fa["reqId"]) : "";
+                                            string faType = fa.ContainsKey("type") && fa["type"] != null ? Convert.ToString(fa["type"]) : "";
+                                            string faUri = fa.ContainsKey("uri") && fa["uri"] != null ? Convert.ToString(fa["uri"]) : "";
+                                            Task ignoredFa = Task.Run(() =>
+                                            {
+                                                string faBrowser = "ego";
+                                                try
+                                                {
+                                                    Dictionary<string, object> curCfg = CdpHelper.ReadConfig(_baseDir, manifest);
+                                                    object bPrefObj;
+                                                    if (curCfg.TryGetValue("htmlBrowser", out bPrefObj) && bPrefObj != null)
+                                                    {
+                                                        string bPref = Convert.ToString(bPrefObj).Trim();
+                                                        if (!string.IsNullOrEmpty(bPref)) faBrowser = bPref;
+                                                    }
+                                                }
+                                                catch { }
+                                                string faErr;
+                                                bool faOk = FileActionHelper.ExecuteFileAction(faType, faUri, faBrowser, out faErr);
+                                                if (!faOk) Log("[📂] 文件操作失败 (" + faType + "): " + faErr);
+                                                if (!string.IsNullOrEmpty(reqId))
+                                                {
+                                                    Dictionary<string, object> reply = new Dictionary<string, object>(StringComparer.Ordinal);
+                                                    reply["ok"] = faOk;
+                                                    if (!faOk) reply["error"] = faErr ?? "操作失败";
+                                                    string expr = "window.__agCsFileActionReply && window.__agCsFileActionReply("
+                                                        + MiniJson.StringifyString(reqId) + ", " + MiniJson.Stringify(reply, false) + ");";
+                                                    Dictionary<string, object> evalP = new Dictionary<string, object>(StringComparer.Ordinal);
+                                                    evalP["expression"] = expr;
+                                                    try
+                                                    {
+                                                        session.SendAsync("Runtime.evaluate", evalP, 4000).GetAwaiter().GetResult();
+                                                    }
+                                                    catch { }
+                                                }
+                                            });
+                                        }
+                                        return;
+                                    }
                                     if (CdpHelper.UpdateConfigSetting(_baseDir, manifest, key, vObj))
                                     {
                                         Log("[⚙] 设置已保存: " + key + " = " + MiniJson.Stringify(vObj, false));
@@ -902,12 +1594,16 @@ namespace AgyClaudeStyle.Watcher
                         Dictionary<string, object> nekoBindParams = new Dictionary<string, object>(StringComparer.Ordinal);
                         nekoBindParams["name"] = "__agCsNekoBinding";
                         await session.SendAsync("Runtime.addBinding", nekoBindParams, 5000).ConfigureAwait(false);
+                        Dictionary<string, object> accBindParams = new Dictionary<string, object>(StringComparer.Ordinal);
+                        accBindParams["name"] = "__agCsAccountBinding";
+                        await session.SendAsync("Runtime.addBinding", accBindParams, 5000).ConfigureAwait(false);
 
                         if (entry.IsMainPage && !string.IsNullOrEmpty(entry.Url) && entry.Url.IndexOf("#t=", StringComparison.OrdinalIgnoreCase) >= 0)
                         {
-                            for (int bi = 0; bi < 10; bi++)
+                            // Antigravity 2.37 切号/冷启动时 language_server State refresh 常需 4~5s，放宽至最多 8s（完成即立刻跳出），避免打断 AuthBootstrap
+                            for (int bi = 0; bi < 40; bi++)
                             {
-                                await Task.Delay(150).ConfigureAwait(false);
+                                await Task.Delay(200).ConfigureAwait(false);
                                 if (session.IsClosed) break;
                                 try
                                 {
@@ -932,7 +1628,28 @@ namespace AgyClaudeStyle.Watcher
                         Log(string.Format("[✓] 已注入 agy-pet: {0} ({1})", entry.Title, status));
                         if (entry.IsMainPage)
                         {
+                            bool stillWaitingLogin = false;
+                            lock (accountLock)
+                            {
+                                loginPageYieldUntilUtc = DateTime.MinValue;
+                                stillWaitingLogin = DateTime.UtcNow <= waitingLoginCaptureUntilUtc;
+                            }
+                            if (!stillWaitingLogin && nekoHost != null) nekoHost.SetLoginYieldMode(false);
                             Task ignoredStallWatch = Task.Run(() => watchFreshWindowStallAsync(entry));
+                            Task ignoredPushSnap = Task.Run(() => pushAccountsSnapshotAsync());
+                            string welcomeText = "";
+                            lock (accountLock)
+                            {
+                                if (!string.IsNullOrEmpty(pendingSwitchWelcome))
+                                {
+                                    welcomeText = pendingSwitchWelcome;
+                                    pendingSwitchWelcome = "";
+                                }
+                            }
+                            if (!string.IsNullOrEmpty(welcomeText) && nekoHost != null)
+                            {
+                                nekoHost.ShowNotice(welcomeText, "ciallo");
+                            }
                         }
 
                         string actCid = "";
@@ -1069,6 +1786,23 @@ namespace AgyClaudeStyle.Watcher
                 string cdpFlagCheckedSig = "";
                 bool cdpFlagCheckedVal = false;
                 DateTime watchStartUtc = DateTime.UtcNow;
+                Timer accountRefreshTimer = new Timer((_) =>
+                {
+                    try
+                    {
+                        if (Volatile.Read(ref accountSwitchingFlag) != 0) return;
+                        Task ignoredRef = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                await AccountVaultHelper.RefreshAllAccountsQuotaAsync().ConfigureAwait(false);
+                                await pushAccountsSnapshotAsync().ConfigureAwait(false);
+                            }
+                            catch { }
+                        });
+                    }
+                    catch { }
+                }, null, 15000, 45000);
 
                 try
                 {
@@ -1078,6 +1812,149 @@ namespace AgyClaudeStyle.Watcher
                         {
                             Log("[*] 父进程 " + parentPid.Value + " 已退出，守护进程自动停止");
                             break;
+                        }
+
+                        // 登录等待期间：轮询 Windows 凭据管理器，一旦官方登录完成立即自动录入快照并恢复桌宠显示
+                        if (!IsTempTestDir(_baseDir))
+                        {
+                            bool checkLoginCap = false;
+                            bool shouldRestoreYield = false;
+                            lock (accountLock)
+                            {
+                                if (waitingLoginCaptureUntilUtc > DateTime.MinValue)
+                                {
+                                    if (DateTime.UtcNow <= waitingLoginCaptureUntilUtc) checkLoginCap = true;
+                                    else
+                                    {
+                                        waitingLoginCaptureUntilUtc = DateTime.MinValue;
+                                        shouldRestoreYield = true;
+                                    }
+                                }
+                                else if (loginPageYieldUntilUtc > DateTime.MinValue && DateTime.UtcNow > loginPageYieldUntilUtc)
+                                {
+                                    loginPageYieldUntilUtc = DateTime.MinValue;
+                                    shouldRestoreYield = true;
+                                }
+                            }
+                            if (checkLoginCap && Volatile.Read(ref accountSwitchingFlag) == 0)
+                            {
+                                string liveEmail;
+                                if (AccountVaultHelper.HasValidLiveCredential(out liveEmail))
+                                {
+                                    string capMsg;
+                                    AccountRecordInfo capRec = AccountVaultHelper.CaptureCurrentAccount(out capMsg);
+                                    lock (accountLock)
+                                    {
+                                        waitingLoginCaptureUntilUtc = DateTime.MinValue;
+                                        loginPageYieldUntilUtc = DateTime.MinValue;
+                                    }
+                                    if (nekoHost != null) nekoHost.SetLoginYieldMode(false);
+                                    if (capRec != null)
+                                    {
+                                        AccountVaultState afterCap = AccountVaultHelper.ReadVaultState();
+                                        int capCnt = 0;
+                                        for (int ci = 0; ci < afterCap.Accounts.Count; ci++) { if (afterCap.Accounts[ci].HasSnapshot) capCnt++; }
+                                        string okMsg = string.Format("🎉 已自动录入账号 {0}（当前共 {1} 个可切换账号）", capRec.Email, capCnt);
+                                        Log("[🔑] " + okMsg);
+                                        if (nekoHost != null) nekoHost.ShowNotice(okMsg, "ciallo");
+                                        Task ignoredP = Task.Run(() => pushAccountsSnapshotAsync());
+                                    }
+                                }
+                            }
+                            else if (shouldRestoreYield && nekoHost != null)
+                            {
+                                nekoHost.SetLoginYieldMode(false);
+                            }
+                            else if (!checkLoginCap && Volatile.Read(ref accountSwitchingFlag) == 0
+                                && (DateTime.UtcNow - lastAutoLiveBindUtc).TotalSeconds >= 8.0)
+                            {
+                                // 自动感知外部切号（如通过 Cockpit Tools 或手动登录）：若当前真实登录号变化或未存快照，原地自动绑定/刷新快照
+                                lastAutoLiveBindUtc = DateTime.UtcNow;
+                                string liveEmail;
+                                if (AccountVaultHelper.HasValidLiveCredential(out liveEmail))
+                                {
+                                    AccountVaultState curSt = AccountVaultHelper.ReadVaultState();
+                                    AccountRecordInfo liveRec = null;
+                                    for (int li = 0; li < curSt.Accounts.Count; li++)
+                                    {
+                                        if (string.Equals(curSt.Accounts[li].Email, liveEmail, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            liveRec = curSt.Accounts[li];
+                                            break;
+                                        }
+                                    }
+                                    bool activeChanged = !string.Equals(curSt.ActiveEmail, liveEmail, StringComparison.OrdinalIgnoreCase);
+                                    bool needsFirstSnap = liveRec == null || !liveRec.HasSnapshot;
+                                    if (activeChanged || needsFirstSnap)
+                                    {
+                                        string autoCapMsg;
+                                        AccountRecordInfo capRec = AccountVaultHelper.CaptureCurrentAccount(out autoCapMsg);
+                                        if (capRec != null)
+                                        {
+                                            lock (accountLock)
+                                            {
+                                                suppressAutoSwitchUntilUtc = DateTime.UtcNow.AddSeconds(90);
+                                            }
+                                            if (activeChanged && nekoHost != null)
+                                            {
+                                                nekoHost.ResetQuotaCache();
+                                            }
+                                            Log("[🔑] 自动感知当前已登录账号并绑定快照（已挂 90s 免自动切号保护）: " + capRec.Email);
+                                            if (needsFirstSnap && nekoHost != null)
+                                            {
+                                                nekoHost.ShowNotice(string.Format("📸 检测到已登录 {0}，已自动绑定登录快照✦", capRec.Email), "ciallo");
+                                            }
+                                            Task ignoredP = Task.Run(() => pushAccountsSnapshotAsync());
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 优先账号 5h 额度恢复巡检（每 30 秒一次；仅在空闲无运行中任务且超过冷却与保护期时自动切回优先号）
+                            if (!checkLoginCap && Volatile.Read(ref accountSwitchingFlag) == 0
+                                && (DateTime.UtcNow - lastPriorityCheckUtc).TotalSeconds >= 30.0)
+                            {
+                                lastPriorityCheckUtc = DateTime.UtcNow;
+                                bool inGuard = false;
+                                lock (accountLock)
+                                {
+                                    inGuard = DateTime.UtcNow < suppressAutoSwitchUntilUtc || DateTime.UtcNow < accountSwitchGuardUntilUtc;
+                                }
+                                bool isBusy = nekoHost != null && nekoHost.HasRunningTask;
+                                if (!inGuard && !isBusy)
+                                {
+                                    AccountVaultState pSt = AccountVaultHelper.ReadVaultState();
+                                    long pNowMs = AccountVaultHelper.NowMs();
+                                    long pCoolMs = Math.Max(30, pSt.AutoSwitchCooldownSec) * 1000L;
+                                    if (pSt.AutoSwitchEnabled && pSt.PriorityReturnEnabled && (pNowMs - pSt.LastSwitchAtMs >= pCoolMs))
+                                    {
+                                        AccountRecordInfo cand = AccountVaultHelper.PickRecoveredPriorityAccount(pSt, pNowMs, 50.0);
+                                        if (cand != null)
+                                        {
+                                            // 若缓存较旧，先联网/本地同步一次确认 5h 确实已恢复
+                                            long candAgeMs = cand.Quota != null ? (pNowMs - cand.Quota.UpdatedAtMs) : long.MaxValue;
+                                            if (candAgeMs > 60000L)
+                                            {
+                                                try { await AccountVaultHelper.RefreshAllAccountsQuotaAsync().ConfigureAwait(false); } catch { }
+                                                pSt = AccountVaultHelper.ReadVaultState();
+                                                pNowMs = AccountVaultHelper.NowMs();
+                                                cand = AccountVaultHelper.PickRecoveredPriorityAccount(pSt, pNowMs, 50.0);
+                                            }
+                                            if (cand != null && (nekoHost == null || !nekoHost.HasRunningTask))
+                                            {
+                                                double? c5, cm5, cw, cmin, cp;
+                                                long cr5, crw;
+                                                bool cr5r, crwr;
+                                                AccountVaultHelper.ComputeEffectiveQuota(cand, pNowMs, "", out c5, out cr5, out cr5r, out cm5, out cw, out crw, out crwr, out cmin, out cp);
+                                                string pMsg = string.Format("⭐ 优先账号 {0} 的 5h 额度已恢复 ({1}%)，正在自动切回...", cand.Email, c5.HasValue ? Math.Round(c5.Value) : 100);
+                                                Log("[🔑] " + pMsg);
+                                                if (nekoHost != null) nekoHost.ShowNotice(pMsg, "ciallo");
+                                                await handleAccountActionAsync("autoSwitchTo", cand.Email).ConfigureAwait(false);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         int sleepMs = _pollMs;
@@ -1173,13 +2050,19 @@ namespace AgyClaudeStyle.Watcher
                                     exitOnClose = exitOnHostCloseFlag || cfgExitOnHostClose;
                                 }
 
+                                bool isAccountSwitchActive = Volatile.Read(ref accountSwitchingFlag) != 0;
+                                lock (accountLock)
+                                {
+                                    if (DateTime.UtcNow <= accountSwitchGuardUntilUtc) isAccountSwitchActive = true;
+                                }
+
                                 List<int> runningPids = isExplicitPort ? new List<int>() : CdpHelper.GetAntigravityProcessIds();
-                                if (exitOnClose && hadWin && attached.IsEmpty && consecutivePortFailures >= 3 && runningPids.Count == 0)
+                                if (!isAccountSwitchActive && exitOnClose && hadWin && attached.IsEmpty && consecutivePortFailures >= 3 && runningPids.Count == 0)
                                 {
                                     Log("[*] Antigravity 宿主已关闭，守护进程自动退出");
                                     break;
                                 }
-                                if (exitOnClose && startupGraceEnabled && !hadWin && attached.IsEmpty && consecutivePortFailures >= 2 &&
+                                if (!isAccountSwitchActive && exitOnClose && startupGraceEnabled && !hadWin && attached.IsEmpty && consecutivePortFailures >= 2 &&
                                     runningPids.Count == 0 && (DateTime.UtcNow - watchStartUtc).TotalSeconds >= startupGraceSeconds)
                                 {
                                     Log(string.Format("[*] 超过启动宽限 ({0}s) 仍未检测到 Antigravity 窗口，监听自动退出", startupGraceSeconds));
@@ -1266,7 +2149,8 @@ namespace AgyClaudeStyle.Watcher
                                     _baseDir,
                                     mOn && dOn,
                                     (vis) => { try { CdpHelper.UpdateConfigSetting(_baseDir, manifest, "desktopPet", vis); } catch { } },
-                                    navigateConversation);
+                                    navigateConversation,
+                                    dispatchAccountAction);
                             }
                             catch { }
                         }
@@ -1285,6 +2169,7 @@ namespace AgyClaudeStyle.Watcher
                 finally
                 {
                     if (nekoHost != null) { try { nekoHost.Dispose(); } catch { } }
+                    if (accountRefreshTimer != null) { try { accountRefreshTimer.Dispose(); } catch { } }
                     if (fsw != null) { try { fsw.Dispose(); } catch { } }
                     if (reloadTimer != null) { try { reloadTimer.Dispose(); } catch { } }
                     foreach (KeyValuePair<string, AttachedEntry> kv in attached)

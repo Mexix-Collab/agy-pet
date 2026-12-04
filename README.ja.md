@@ -83,14 +83,14 @@ Antigravity 内蔵の **Chrome DevTools Protocol（CDP）** による非破壊�
 ## 🚀 クイックスタート
 
 > [!TIP]
-> 本 Git リポジトリはソースコードのみ（約 8.6 MB）です。114 種の WebM アニメーションをすべて同梱した **Node.js 不要** の Windows インストーラー `AGY-Pet-v2.0.0-Windows-x64.exe` は **[Releases](https://github.com/Mexix-Collab/agy-pet/releases)** からダウンロードしてください。
+> 本 Git リポジトリはソースコードのみ（約 8.6 MB）です。114 種の WebM アニメーションをすべて同梱した **Node.js 不要** の Windows インストーラー `AGY-Pet-v2.1.0-Windows-x64.exe` は **[Releases](https://github.com/Mexix-Collab/agy-pet/releases)** からダウンロードしてください。
 
 ```bash
 # macOS / Linux（Node.js >= 22）
 git clone https://github.com/Mexix-Collab/agy-pet.git
 cd agy-pet
 npm run managed   # マネージド起動（推奨）
-npm test          # 全 97 テストを実行
+npm test          # 全 120 テストを実行
 ```
 
 ---

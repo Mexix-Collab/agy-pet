@@ -11,12 +11,17 @@
 const fs = require('fs');
 const path = require('path');
 let cdpApi = require('./cdp');
+let accountVault = null;
+try {
+  accountVault = require('./account-vault');
+} catch {}
 const {
   PID_FILE,
   CONFIG_FILE,
   SETTING_BINDING,
   STARTUP_GRACE_SECONDS,
 } = cdpApi;
+const ACCOUNT_BINDING = '__agCsAccountBinding';
 
 const MANAGED = process.argv.includes('--managed');
 const LAUNCH = MANAGED || process.argv.includes('--launch');
@@ -379,6 +384,160 @@ async function watch({
     } catch {}
   }
 
+  let accountSwitching = false;
+  let accountSwitchGuardUntil = 0;
+  let lastAutoSwitchAttemptAt = 0;
+
+  async function pushAccountsSnapshotToPages() {
+    if (!accountVault) return;
+    try {
+      accountVault.syncFromCockpitLocal();
+    } catch {}
+    const st = accountVault.readVaultState();
+    const nowMs = Date.now();
+    const payload = {
+      activeEmail: st.activeEmail || '',
+      autoSwitchEnabled: st.autoSwitchEnabled !== false,
+      autoSwitchThresholdPct: Number(st.autoSwitchThresholdPct ?? 5),
+      autoSwitchCooldownSec: st.autoSwitchCooldownSec || 90,
+      lastSwitchAtMs: st.lastSwitchAtMs || 0,
+      accounts: (st.accounts || []).map((acc) => {
+        const view = accountVault.getEffectiveQuotaView(acc, nowMs);
+        return {
+          id: acc.id,
+          email: acc.email,
+          name: acc.name,
+          planName: acc.planName,
+          tierName: acc.tierName,
+          hasSnapshot: Boolean(acc.hasSnapshot),
+          isActive: String(acc.email || '').toLowerCase() === String(st.activeEmail || '').toLowerCase(),
+          fiveHourPct: view.fiveHourPct,
+          minFiveHourPct: view.minFiveHourPct,
+          fiveHourResetAtMs: view.fiveHourResetAtMs,
+          fiveHourResetText: view.fiveHourProjectedReset ? '已重置' : accountVault.formatResetCountdown(view.fiveHourResetAtMs, nowMs, true),
+          weeklyPct: view.weeklyPct,
+          weeklyResetAtMs: view.weeklyResetAtMs,
+          weeklyResetText: view.weeklyProjectedReset ? '已重置' : accountVault.formatResetCountdown(view.weeklyResetAtMs, nowMs, true),
+          menuLabel: accountVault.formatAccountMenuLabel(acc, st.activeEmail, nowMs, true),
+        };
+      }),
+    };
+    const js = `(() => { try { if (window.__agClaudeStyle && typeof window.__agClaudeStyle.setAccountsSnapshot === 'function') window.__agClaudeStyle.setAccountsSnapshot(${JSON.stringify(payload)}); } catch {} })()`;
+    for (const entry of attached.values()) {
+      if (!entry?.session || entry.session.closed) continue;
+      try {
+        await entry.session.evaluate(js);
+      } catch {}
+    }
+  }
+
+  async function handleAccountAction(msg) {
+    if (!accountVault) return;
+    const type = String(msg?.type || '');
+    try {
+      if (type === 'syncLiveQuota') {
+        accountVault.updateAccountQuotaFromLive(msg);
+        const st = accountVault.readVaultState();
+        const cur = st.accounts.find((a) => String(a.email || '').toLowerCase() === String(st.activeEmail || '').toLowerCase());
+        if (!cur?.hasSnapshot || Date.now() - Number(cur.capturedAtMs || 0) > 300000) {
+          try { accountVault.captureCurrentAccount(); } catch {}
+        }
+        await pushAccountsSnapshotToPages();
+      } else if (type === 'requestList') {
+        await pushAccountsSnapshotToPages();
+      } else if (type === 'captureCurrent') {
+        const res = accountVault.captureCurrentAccount();
+        log(res.ok ? `[🔑] 已录入/更新账号: ${res.account.email}` : `[!] 录入账号失败: ${res.reason}`);
+        await pushAccountsSnapshotToPages();
+      } else if (type === 'syncCockpit') {
+        accountVault.syncFromCockpitLocal();
+        await pushAccountsSnapshotToPages();
+      } else if (type === 'refreshAll') {
+        await accountVault.refreshAllAccountsQuota();
+        await pushAccountsSnapshotToPages();
+      } else if (type === 'setAutoSwitch') {
+        const st = accountVault.readVaultState();
+        st.autoSwitchEnabled = Boolean(msg?.enabled);
+        accountVault.writeVaultState(st);
+        await pushAccountsSnapshotToPages();
+      } else if (type === 'setThreshold') {
+        const st = accountVault.readVaultState();
+        const th = Math.max(0, Math.min(50, Number(msg?.threshold ?? 5) || 0));
+        st.autoSwitchThresholdPct = th;
+        st.autoSwitchEnabled = true;
+        accountVault.writeVaultState(st);
+        await pushAccountsSnapshotToPages();
+      } else if (type === 'loginNew') {
+        if (accountSwitching) return;
+        accountSwitching = true;
+        accountSwitchGuardUntil = Date.now() + 25000;
+        try {
+          const initialProc = cdpApi.detectAntigravityProcess();
+          const resolvedPath =
+            cdpApi.resolveRunningAntigravityPath(initialProc.pids || []) || cdpApi.findAntigravityExecutable();
+          if (!resolvedPath || !fs.existsSync(resolvedPath)) return;
+          const swRes = await accountVault.prepareNewAccountLoginLifecycle({
+            closeAntigravity: async () => {
+              const r = await cdpApi.closeAntigravityGracefully({ waitMs: 8000, forceKillOnTimeout: true });
+              return r.closed;
+            },
+            launchAntigravity: async () => cdpApi.launchAntigravityWithCdp({ port: 0, appPath: resolvedPath }),
+          });
+          accountSwitchGuardUntil = Date.now() + 25000;
+          log(swRes.ok ? '[🔑] 已清空登录态并重启 Antigravity 进入登录页' : `[!] 登录引导失败: ${swRes.reason}`);
+        } finally {
+          accountSwitching = false;
+        }
+      } else if (type === 'switchAccount' || type === 'autoSwitchIfDepleted') {
+        if (accountSwitching) return;
+        let targetEmail = String(msg?.email || '').trim().toLowerCase();
+        if (type === 'autoSwitchIfDepleted') {
+          const st = accountVault.readVaultState();
+          if (st.autoSwitchEnabled === false) return;
+          const nowMs = Date.now();
+          const cooldownMs = Math.max(30, Number(st.autoSwitchCooldownSec || 90)) * 1000;
+          if (nowMs - Number(st.lastSwitchAtMs || 0) < cooldownMs) return;
+          if (nowMs - lastAutoSwitchAttemptAt < 30000) return;
+          lastAutoSwitchAttemptAt = nowMs;
+          try { await accountVault.refreshAllAccountsQuota(); } catch {}
+          const freshSt = accountVault.readVaultState();
+          const best = accountVault.pickBestFallbackAccount(freshSt, Date.now(), String(msg?.activeGroup || ''));
+          if (!best) {
+            log('[🔑] 当前账号额度低于阈值，且暂无可用已录入备用账号');
+            return;
+          }
+          targetEmail = best.email;
+        }
+        if (!targetEmail) return;
+        accountSwitching = true;
+        accountSwitchGuardUntil = Date.now() + 25000;
+        try {
+          const initialProc = cdpApi.detectAntigravityProcess();
+          const resolvedPath =
+            cdpApi.resolveRunningAntigravityPath(initialProc.pids || []) || cdpApi.findAntigravityExecutable();
+          if (!resolvedPath || !fs.existsSync(resolvedPath)) {
+            log('[!] 切号失败：未找到 Antigravity 可执行文件');
+            return;
+          }
+          log(`[🔑] 正在关闭 Antigravity 并切换至 ${targetEmail}...`);
+          const swRes = await accountVault.switchAccountWithLifecycle(targetEmail, {
+            closeAntigravity: async () => {
+              const r = await cdpApi.closeAntigravityGracefully({ waitMs: 8000, forceKillOnTimeout: true });
+              return r.closed;
+            },
+            launchAntigravity: async () => cdpApi.launchAntigravityWithCdp({ port: 0, appPath: resolvedPath }),
+          });
+          accountSwitchGuardUntil = Date.now() + 25000;
+          log(swRes.ok ? `[✓] 已切换账号并重启 Antigravity: ${targetEmail}` : `[!] 切号失败: ${swRes.reason}`);
+        } finally {
+          accountSwitching = false;
+        }
+      }
+    } catch (err) {
+      log(`[!] 账号调度异常: ${err.message}`);
+    }
+  }
+
   async function apply(entry, opts = {}) {
     return applyPageScripts(entry, { expr, configExpr, refreshOnly: opts.refreshOnly });
   }
@@ -395,9 +554,28 @@ async function watch({
       };
       await session.send('Page.enable');
       session.on('Runtime.bindingCalled', ({ name, payload }) => {
+        if (name === ACCOUNT_BINDING) {
+          try {
+            const msg = JSON.parse(payload);
+            handleAccountAction(msg);
+          } catch {}
+          return;
+        }
         if (name !== SETTING_BINDING) return;
         try {
           const { key, value } = JSON.parse(payload);
+          if (key === '__fileAction' && value && typeof value === 'object') {
+            const res = cdpApi.executeFileAction({
+              type: value.type,
+              uri: value.uri,
+              htmlBrowser: currentConfig.htmlBrowser,
+            });
+            if (value.reqId) {
+              const expr = `window.__agCsFileActionReply && window.__agCsFileActionReply(${JSON.stringify(String(value.reqId))}, ${JSON.stringify(res)});`;
+              session.send('Runtime.evaluate', { expression: expr }).catch(() => {});
+            }
+            return;
+          }
           if (cdpApi.updateConfigSetting(key, value)) {
             currentConfig = cdpApi.readConfig();
             log(`[⚙] 设置已保存: ${key} = ${JSON.stringify(value)}`);
@@ -406,9 +584,11 @@ async function watch({
       });
       await session.send('Runtime.enable');
       await session.send('Runtime.addBinding', { name: SETTING_BINDING });
+      await session.send('Runtime.addBinding', { name: ACCOUNT_BINDING });
       const res = await apply(entry);
       hadAttachedWindow = true;
       log(`[✓] 已注入 agy-claude-style: ${shortTitle(page)} (${res.status})`);
+      pushAccountsSnapshotToPages();
     } catch (err) {
       const entry = attached.get(page.id);
       if (entry) entry.session.close();
@@ -465,12 +645,14 @@ async function watch({
         }
 
         const proc = process.env.AG_CDP_PORT ? { running: false, pids: [] } : cdpApi.detectAntigravityProcess();
+        const isSwitchGuard = accountSwitching || Date.now() <= accountSwitchGuardUntil;
         const shouldExitOnClose = effectiveExitOnCloseFlag || currentConfig.exitOnHostClose === true;
-        if (shouldExitOnClose && hadAttachedWindow && attached.size === 0 && consecutivePortFailures >= 3 && !proc.running) {
+        if (!isSwitchGuard && shouldExitOnClose && hadAttachedWindow && attached.size === 0 && consecutivePortFailures >= 3 && !proc.running) {
           shutdown(0, 'Antigravity 宿主已关闭');
           return;
         }
         if (
+          !isSwitchGuard &&
           shouldExitOnClose &&
           startupGraceEnabled &&
           !hadAttachedWindow &&

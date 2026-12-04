@@ -94,7 +94,7 @@ Powered by Antigravity's built-in **Chrome DevTools Protocol (CDP)** for non-des
 > **Ready-to-Run Installer**: This Git repository stays ultra-light (~8.6 MB, source code only; the 114 large `.webm` animations are excluded from Git). Download the self-contained Windows installer `AGY-Pet-v<version>-Windows-x64.exe` from **[Releases](https://github.com/Mexix-Collab/agy-pet/releases)** — includes all 114 animations and requires **no Node.js** on the target machine.
 
 ### 🪟 Windows Standalone Installer & 3 MB Core Auto-Updater
-1. **First-time install**: Download `AGY-Pet-v2.0.0-Windows-x64.exe` from **[Releases](https://github.com/Mexix-Collab/agy-pet/releases)** (all 114 animations bundled).
+1. **First-time install**: Download `AGY-Pet-v2.1.0-Windows-x64.exe` from **[Releases](https://github.com/Mexix-Collab/agy-pet/releases)** (all 114 animations bundled).
 2. **Future updates (no re-downloading 235 MB)**: Right-click the Desktop Pet → **Check for Updates** to auto-download the ~3 MB `AGY-Pet-v<version>-Core-Windows-x64.exe` with SHA256 verification and upgrade in-place while preserving all animations, titles, and settings.
 3. Run the high-DPI installer, choose **Managed Mode (Recommended, 0 idle background processes)** or **Daemon Mode**, optionally enable `agy-fast`, and click **Install**.
    - Installs to `%LOCALAPPDATA%\agy-pet` and automatically migrates legacy `agy-claude-style` settings if present.
@@ -109,7 +109,7 @@ npm run managed   # Recommended: launch Antigravity with CDP & exit when it clos
 npm run inject    # One-shot inject
 npm run watch     # Persistent watcher
 npm run remove    # Clean revert
-npm test          # Run all 97 unit & E2E tests
+npm test          # Run all 120 unit & E2E tests
 ```
 
 ---

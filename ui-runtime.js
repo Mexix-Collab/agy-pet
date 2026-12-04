@@ -187,24 +187,33 @@
     ensureSettingsSection();
   }
 
+  function setAttrIfChanged(el, name, val) {
+    if (el.getAttribute(name) !== val) el.setAttribute(name, val);
+  }
+
+  function removeAttrIfPresent(el, name) {
+    if (el.hasAttribute(name)) el.removeAttribute(name);
+  }
+
   function applyRootAttrs() {
     const html = document.documentElement;
     if (!html) return;
     const palette = cfg.palette === 'claude' ? 'claude' : cfg.palette === 'host' ? 'host' : 'obsidian';
     const lang = getLang();
-    html.setAttribute('data-ag-cs-style', '1');
-    html.setAttribute('data-ag-cs-palette', palette);
-    html.setAttribute('data-ag-cs-home', cfg.homeLayout === 'classic' ? 'classic' : cfg.homeLayout === 'off' ? 'off' : 'studio');
-    html.setAttribute('data-ag-cs-composer', cfg.composerRestyle === false ? 'off' : 'on');
-    html.setAttribute('data-ag-cs-logo-ink', cfg.logoInk === 'foreground' ? 'foreground' : 'accent');
-    html.setAttribute('data-ag-cs-sidebar', cfg.sidebarRestyle === false ? 'off' : 'on');
-    html.setAttribute('data-ag-cs-sidebar-compact', cfg.sidebarCompact === true ? 'on' : 'off');
-    html.setAttribute('data-ag-cs-hud-compact', cfg.hudCompact === true ? 'on' : 'off');
-    html.setAttribute('data-ag-cs-effort-accent', cfg.effortAccent === false ? 'off' : 'on');
-    html.setAttribute('data-ag-cs-lang', lang);
+    setAttrIfChanged(html, 'data-ag-cs-style', '1');
+    setAttrIfChanged(html, 'data-ag-cs-palette', palette);
+    setAttrIfChanged(html, 'data-ag-cs-home', cfg.homeLayout === 'classic' ? 'classic' : cfg.homeLayout === 'off' ? 'off' : 'studio');
+    setAttrIfChanged(html, 'data-ag-cs-composer', cfg.composerRestyle === false ? 'off' : 'on');
+    setAttrIfChanged(html, 'data-ag-cs-logo-ink', cfg.logoInk === 'foreground' ? 'foreground' : 'accent');
+    setAttrIfChanged(html, 'data-ag-cs-sidebar', cfg.sidebarRestyle === false ? 'off' : 'on');
+    setAttrIfChanged(html, 'data-ag-cs-sidebar-compact', cfg.sidebarCompact === true ? 'on' : 'off');
+    setAttrIfChanged(html, 'data-ag-cs-sidebar-fold-empty', cfg.sidebarFoldEmpty === false ? 'off' : 'on');
+    setAttrIfChanged(html, 'data-ag-cs-hud-compact', cfg.hudCompact === true ? 'on' : 'off');
+    setAttrIfChanged(html, 'data-ag-cs-effort-accent', cfg.effortAccent === false ? 'off' : 'on');
+    setAttrIfChanged(html, 'data-ag-cs-lang', lang);
     const isCjk = i18nCore && typeof i18nCore.isCjkLanguage === 'function' ? i18nCore.isCjkLanguage(lang) : isZh();
-    if (isCjk) html.setAttribute('data-ag-cs-cjk', '1');
-    else html.removeAttribute('data-ag-cs-cjk');
+    if (isCjk) setAttrIfChanged(html, 'data-ag-cs-cjk', '1');
+    else removeAttrIfPresent(html, 'data-ag-cs-cjk');
 
     const prevLang = lastAppliedLang;
     if (domTranslator && typeof domTranslator.setExtraLocales === 'function') {
@@ -226,11 +235,12 @@
     }
 
     const perfBd = cfg.performanceBackdrop === 'page' || cfg.performanceBackdrop === 'off' ? cfg.performanceBackdrop : 'card';
-    html.setAttribute('data-ag-cs-perf-backdrop', perfBd);
+    setAttrIfChanged(html, 'data-ag-cs-perf-backdrop', perfBd);
     if (perfBd !== 'page' || effortCore.normalizeEffortStyle(cfg.effortSliderStyle) !== 'liangwufeng') {
       unmountPerfBackdrop();
     }
     const dark = isDarkTheme();
+    setAttrIfChanged(html, 'data-ag-cs-theme', dark ? 'dark' : 'light');
     const themeKey = `${palette}|${dark ? 'd' : 'l'}`;
     if (themeKey !== lastThemeKey) {
       lastThemeKey = themeKey;
@@ -289,7 +299,7 @@
 
   function ensureHooks(allowPartial = false) {
     const anchors = document.querySelectorAll(
-      '[data-testid="conversation-view"], [data-testid="agent-input-box"], [data-testid="agent-response"], [data-testid="conversation-row-sidebar"], [data-testid="new-conversation-button"], [data-testid="home-greeting"]'
+      '[data-testid="conversation-view"], [data-testid="agent-input-box"], [data-testid="agent-response"], [data-testid="conversation-row-sidebar"], [data-testid^="sidebar-agent-row-"], [data-testid="sidebar-navigation-items"], [data-testid="new-conversation-button"], [data-testid="home-greeting"]'
     );
     const primaryAnchor = anchors[0] || null;
     if (
@@ -1404,6 +1414,62 @@
   let cachedQuotaData = null;
   let quotaFetchPromise = null;
   let lastQuotaFetchAt = 0;
+  let accountsSnapshot = null;
+  let lastAutoSwitchSignalAt = 0;
+
+  function sendAccountAction(payload) {
+    try {
+      const bind = window.__agCsAccountBinding;
+      if (typeof bind === 'function') {
+        bind(JSON.stringify(payload || {}));
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function syncQuotaAndCheckAutoSwitch(quotaData, userState) {
+    if (!quotaData || typeof sendAccountAction !== 'function') return;
+    try {
+      const us = userState?.userStatus || userState || {};
+      const email = String(us.email || us.user?.email || '').trim().toLowerCase();
+      const name = String(us.name || '').trim();
+      sendAccountAction({
+        type: 'syncLiveQuota',
+        email,
+        name,
+        planName: String(quotaData.planName || ''),
+        tierName: String(quotaData.tierName || ''),
+        availableCredits: typeof quotaData.credits?.availableCredits === 'number' ? quotaData.credits.availableCredits : null,
+        groups: Array.isArray(quotaData.groups) ? quotaData.groups : [],
+      });
+
+      const activeQ = getActiveQuotaForInfo(quotaData, crabState.anchor) || quotaData.groups?.[0] || null;
+      const remPct = activeQ && typeof activeQ.effectiveRemainingPct === 'number' ? activeQ.effectiveRemainingPct : null;
+      const autoOn = !accountsSnapshot || accountsSnapshot.autoSwitchEnabled !== false;
+      const thresholdPct = Number(accountsSnapshot?.autoSwitchThresholdPct ?? 5);
+      const now = Date.now();
+      if (autoOn && remPct !== null && remPct <= thresholdPct && now - lastAutoSwitchSignalAt > 30000) {
+        lastAutoSwitchSignalAt = now;
+        const capturedOthers = (accountsSnapshot?.accounts || []).filter((a) => a.hasSnapshot && !a.isActive);
+        if (accountsSnapshot && capturedOthers.length === 0) {
+          showNekoBubble(
+            isZh()
+              ? `额度已 ≤${thresholdPct}%！其余账号尚未录入快照，右键宠物点击「待录入」账号即可一键登录录入`
+              : `Quota ≤${thresholdPct}%! Click an uncaptured account in pet menu to capture`,
+            6000,
+            { force: true }
+          );
+        }
+        sendAccountAction({
+          type: 'autoSwitchIfDepleted',
+          reason: 'quota_depleted',
+          activeGroup: String(activeQ?.groupName || activeQ?.name || ''),
+          email,
+        });
+      }
+    } catch {}
+  }
   let openPopover = null;
   let openPopoverAnchor = null;
   let openPopoverCascadeId = '';
@@ -1411,14 +1477,33 @@
 
   function normalizeModelCtxKey(label) {
     return String(label || '')
+      .replace(/\s*[·•|]\s*(?:\d+(?:\.\d+)?\s*[kKmMgG]\b|default|standard|标准|標準).*$/i, '')
       .replace(/\s*\([^)]*\)\s*/g, ' ')
       .replace(/\b(?:low|medium|med|high|xhigh|extra|max|minimal|light|none|off|ultra)\b/gi, ' ')
+      .replace(/(?:极限推理|極限推理|超强推理|超強推理|最大推論|超高推論|高推理|中推理|低推理|高推論|中推論|低推論|极限|極限|极高|極高|最大|超高|超强|超強|极低|極低|最低|轻度|輕度|额外|額外|中等|[高中低轻轻])$/u, '')
       .replace(/\s+/g, ' ')
       .trim()
       .toLowerCase();
   }
 
+  function parseContextWindowAttr(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return 0;
+    const direct = Number(s);
+    if (Number.isFinite(direct) && direct >= 1000) return Math.round(direct);
+    const m = /^(\d+(?:\.\d+)?)\s*([kKmMgG])$/.exec(s);
+    if (!m) return 0;
+    const num = parseFloat(m[1]);
+    const unit = m[2].toUpperCase();
+    const mul = unit === 'G' ? 1e9 : unit === 'M' ? 1e6 : 1e3;
+    return Number.isFinite(num) && num > 0 ? Math.round(num * mul) : 0;
+  }
+
   function getKnownMaxContextForCard(card, data) {
+    const scope = card || document;
+    const btn = scope.querySelector ? scope.querySelector('[data-testid="model-selector-trigger"]') : null;
+    const attrWin = parseContextWindowAttr(btn?.getAttribute?.('data-context-window'));
+    if (attrWin > 0) return attrWin;
     const key = normalizeModelCtxKey(getCurrentModelLabel(card) || data?.lastModel || '');
     return (key && knownModelMaxCtx.get(key)) || 0;
   }
@@ -1540,6 +1625,8 @@
     const scope = card || document;
     const btn = scope.querySelector('[data-testid="model-selector-trigger"]');
     if (btn) {
+      const dataLabel = (btn.getAttribute('data-model-label') || '').trim();
+      if (dataLabel) return dataLabel;
       const aria = btn.getAttribute('aria-label') || '';
       const jaMatch = aria.match(/（現在[：:]\s*(.+)）$/);
       if (jaMatch && jaMatch[1]) return jaMatch[1].trim();
@@ -1551,10 +1638,32 @@
     return '';
   }
 
+  function readDraftText(node) {
+    if (!node || node.hidden || node.nodeType === 8) return '';
+    if (String(node.tagName || '').toUpperCase() === 'BR') return '\n';
+    const children =
+      node.childNodes && node.childNodes.length
+        ? node.childNodes
+        : node.children && node.children.length
+        ? node.children
+        : null;
+    if (!children) return node.textContent || '';
+
+    let text = '';
+    for (const child of children) {
+      const childText = readDraftText(child);
+      if (!childText) continue;
+      const isBlock = /^(BLOCKQUOTE|DIV|H[1-6]|LI|P|PRE)$/.test(String(child.tagName || '').toUpperCase());
+      text += isBlock ? `\n${childText}\n` : childText;
+    }
+    return text;
+  }
+
   function getDraftInfo(card) {
     const scope = card || document.querySelector('[data-testid="agent-input-box"]') || document;
     const ed = scope.querySelector ? scope.querySelector('[contenteditable="true"]') : null;
-    const raw = ed ? String(ed.innerText ?? ed.textContent ?? '').trim() : '';
+    // Avoid innerText: reading innerText forces a synchronous Blink layout pass on every composer sync tick.
+    const raw = ed ? readDraftText(ed).trim() : '';
     if (!raw || typeof usageCore.estimateTextTokens !== 'function') {
       return { tokens: 0, chars: 0, cjk: 0, words: 0, codeSymbols: 0 };
     }
@@ -1576,6 +1685,7 @@
         if (typeof usageCore.normalizeQuotaData === 'function') {
           const st = h.store?.getState?.() || null;
           cachedQuotaData = usageCore.normalizeQuotaData(raw, st, st?.credits || null, getLang());
+          syncQuotaAndCheckAutoSwitch(cachedQuotaData, st);
         }
         lastQuotaFetchAt = Date.now();
       } catch {} finally {
@@ -1775,7 +1885,9 @@
     };
     setTimeout(() => {
       if (destroyed) return;
-      const opt = Array.from(document.querySelectorAll('[role="option"], [data-testid="slash-command-menu"] button')).find(
+      const opt = Array.from(
+        document.querySelectorAll('[role="option"], [data-mention-menu] [role="option"], [data-testid="slash-command-menu"] button')
+      ).find(
         (el) => /\/?compact\b/i.test(String(el.textContent || ''))
       );
       if (opt && typeof opt.click === 'function') {
@@ -1822,40 +1934,98 @@
     const fmtNum = (n) => (Math.abs(n - Math.round(n)) < 0.05 ? String(Math.round(n)) : n.toFixed(1));
 
     if (activeQuota && typeof activeQuota.effectiveRemainingPct === 'number') {
-      const remPct = Math.max(0, Math.min(100, Number(activeQuota.effectiveRemainingPct)));
+      const allGroups = Array.isArray(cachedQuotaData?.groups) && cachedQuotaData.groups.length > 0
+        ? cachedQuotaData.groups
+        : [activeQuota];
+      let remPct = Math.max(0, Math.min(100, Number(activeQuota.effectiveRemainingPct)));
+      if (allGroups.length > 1) {
+        let minPoolRem = 100;
+        let foundAnyPool = false;
+        for (const g of allGroups) {
+          if (!g) continue;
+          const g5 = g.b5h && !g.b5h.disabled && typeof g.b5h.remainingPct === 'number' ? Number(g.b5h.remainingPct) : null;
+          const gW = g.bWeek && g.bWeek !== g.b5h && !g.bWeek.disabled && typeof g.bWeek.remainingPct === 'number' ? Number(g.bWeek.remainingPct) : null;
+          if (g5 !== null && Number.isFinite(g5)) {
+            minPoolRem = Math.min(minPoolRem, Math.max(0, Math.min(100, g5)));
+            foundAnyPool = true;
+          }
+          if (gW !== null && Number.isFinite(gW)) {
+            minPoolRem = Math.min(minPoolRem, Math.max(0, Math.min(100, gW)));
+            foundAnyPool = true;
+          }
+        }
+        if (foundAnyPool) remPct = minPoolRem;
+      }
       const usedPct = Math.max(0, Math.min(100, 100 - remPct));
-      const r5h = fmtBucketReset(activeQuota.b5h, lang);
-      const rWeek = fmtBucketReset(activeQuota.bWeek, lang);
-      const gName = activeQuota.groupName ? activeQuota.groupName.trim() : '';
+      const activeKey = String(activeQuota.groupName || activeQuota.name || '').trim().toLowerCase();
+      const tierStr = String(cachedQuotaData?.tierName || cachedQuotaData?.planName || '').trim();
+      const shortGroupTitle = (raw) => {
+        const low = String(raw || '').toLowerCase();
+        if (low.includes('gemini')) return 'Gemini';
+        if (low.includes('claude') || low.includes('gpt')) return 'Claude/GPT';
+        return String(raw || '').trim() || (zh ? '主池' : 'Pool');
+      };
       const lines = [];
-      if (gName) lines.push(`【${gName}】`);
-      const b5h = activeQuota.b5h;
-      const bWeek = activeQuota.bWeek && activeQuota.bWeek !== b5h ? activeQuota.bWeek : null;
-      if (b5h && !b5h.disabled && typeof b5h.remainingPct === 'number') {
-        const rem5 = Math.max(0, Math.min(100, Number(b5h.remainingPct)));
-        const used5 = Math.max(0, Math.min(100, 100 - rem5));
-        lines.push(
-          zh
-            ? `5h额度：已用 ${fmtNum(used5)}% · 剩余 ${fmtNum(rem5)}%${r5h ? ` (${r5h})` : ''}`
-            : `5h Quota: Used ${fmtNum(used5)}% · Rem ${fmtNum(rem5)}%${r5h ? ` (${r5h})` : ''}`
-        );
+      if (allGroups.length > 1) {
+        lines.push(zh ? `【全池额度${tierStr ? ` · ${tierStr}` : ''}】` : `[All Pools${tierStr ? ` · ${tierStr}` : ''}]`);
+        for (const g of allGroups) {
+          if (!g) continue;
+          const gRaw = String(g.groupName || g.name || '').trim();
+          const isCur = activeKey && gRaw.toLowerCase() === activeKey;
+          const gTag = `${isCur ? '▸ ' : '• '}${shortGroupTitle(gRaw)}`;
+          const g5 = g.b5h && !g.b5h.disabled && typeof g.b5h.remainingPct === 'number' ? g.b5h : null;
+          const gW = g.bWeek && g.bWeek !== g.b5h && !g.bWeek.disabled && typeof g.bWeek.remainingPct === 'number' ? g.bWeek : null;
+          const parts = [];
+          if (g5) {
+            const r5 = fmtBucketReset(g5, lang);
+            parts.push(`5h ${fmtNum(Math.max(0, Math.min(100, Number(g5.remainingPct))))}%${r5 ? `(${r5})` : ''}`);
+          }
+          if (gW) {
+            const rw = fmtBucketReset(gW, lang);
+            parts.push(`${zh ? '周' : 'W'} ${fmtNum(Math.max(0, Math.min(100, Number(gW.remainingPct))))}%${rw ? `(${rw})` : ''}`);
+          }
+          if (parts.length === 0 && typeof g.effectiveRemainingPct === 'number') {
+            parts.push(`${fmtNum(Math.max(0, Math.min(100, Number(g.effectiveRemainingPct))))}%`);
+          }
+          if (parts.length > 0) lines.push(`${gTag}：${parts.join(' · ')}`);
+        }
+      } else {
+        const r5h = fmtBucketReset(activeQuota.b5h, lang);
+        const rWeek = fmtBucketReset(activeQuota.bWeek, lang);
+        const gName = activeQuota.groupName ? activeQuota.groupName.trim() : '';
+        if (gName) lines.push(`【${gName}${tierStr ? ` · ${tierStr}` : ''}】`);
+        const b5h = activeQuota.b5h;
+        const bWeek = activeQuota.bWeek && activeQuota.bWeek !== b5h ? activeQuota.bWeek : null;
+        if (b5h && !b5h.disabled && typeof b5h.remainingPct === 'number') {
+          const rem5 = Math.max(0, Math.min(100, Number(b5h.remainingPct)));
+          const used5 = Math.max(0, Math.min(100, 100 - rem5));
+          lines.push(
+            zh
+              ? `5h额度：已用 ${fmtNum(used5)}% · 剩余 ${fmtNum(rem5)}%${r5h ? ` (${r5h})` : ''}`
+              : `5h Quota: Used ${fmtNum(used5)}% · Rem ${fmtNum(rem5)}%${r5h ? ` (${r5h})` : ''}`
+          );
+        }
+        if (bWeek && !bWeek.disabled && typeof bWeek.remainingPct === 'number') {
+          const remW = Math.max(0, Math.min(100, Number(bWeek.remainingPct)));
+          const usedW = Math.max(0, Math.min(100, 100 - remW));
+          lines.push(
+            zh
+              ? `周额度：已用 ${fmtNum(usedW)}% · 剩余 ${fmtNum(remW)}%${rWeek ? ` (${rWeek})` : ''}`
+              : `Weekly: Used ${fmtNum(usedW)}% · Rem ${fmtNum(remW)}%${rWeek ? ` (${rWeek})` : ''}`
+          );
+        }
+        if (lines.length <= (gName ? 1 : 0)) {
+          const rTxt = r5h || rWeek || '';
+          lines.push(
+            zh
+              ? `额度：已用 ${fmtNum(usedPct)}% · 剩余 ${fmtNum(remPct)}%${rTxt ? ` (${rTxt})` : ''}`
+              : `Quota: Used ${fmtNum(usedPct)}% · Rem ${fmtNum(remPct)}%${rTxt ? ` (${rTxt})` : ''}`
+          );
+        }
       }
-      if (bWeek && !bWeek.disabled && typeof bWeek.remainingPct === 'number') {
-        const remW = Math.max(0, Math.min(100, Number(bWeek.remainingPct)));
-        const usedW = Math.max(0, Math.min(100, 100 - remW));
-        lines.push(
-          zh
-            ? `周额度：已用 ${fmtNum(usedW)}% · 剩余 ${fmtNum(remW)}%${rWeek ? ` (${rWeek})` : ''}`
-            : `Weekly: Used ${fmtNum(usedW)}% · Rem ${fmtNum(remW)}%${rWeek ? ` (${rWeek})` : ''}`
-        );
-      }
-      if (lines.length <= (gName ? 1 : 0)) {
-        const rTxt = r5h || rWeek || '';
-        lines.push(
-          zh
-            ? `额度：已用 ${fmtNum(usedPct)}% · 剩余 ${fmtNum(remPct)}%${rTxt ? ` (${rTxt})` : ''}`
-            : `Quota: Used ${fmtNum(usedPct)}% · Rem ${fmtNum(remPct)}%${rTxt ? ` (${rTxt})` : ''}`
-        );
+      const cr = cachedQuotaData?.credits;
+      if (cr && typeof cr.availableCredits === 'number' && cr.availableCredits > 0) {
+        lines.push(`AI Credits：${Math.round(cr.availableCredits).toLocaleString()}`);
       }
       const { tierIdx, tierText } = pickTier(usedPct);
       return {
@@ -1866,6 +2036,53 @@
         tierIdx,
         tierText,
       };
+    }
+
+    // 冷启动阶段若前端 retrieveUserQuotaSummary 尚未返回，优先使用 accountsSnapshot 中当前活跃账号的双池数据，确保与桌面宠物显示完全一致
+    const snapAccs = Array.isArray(accountsSnapshot?.accounts) ? accountsSnapshot.accounts : [];
+    const snapActive = snapAccs.find((a) => a && a.isActive) || null;
+    if (snapActive && (typeof snapActive.gemini5hPct === 'number' || typeof snapActive.claude5hPct === 'number' || typeof snapActive.fiveHourPct === 'number')) {
+      const sLines = [];
+      const tierStr = String(snapActive.tierBadge || snapActive.tierName || snapActive.planName || '').trim();
+      sLines.push(zh ? `【全池额度${tierStr ? ` · ${tierStr}` : ''}】` : `[All Pools${tierStr ? ` · ${tierStr}` : ''}]`);
+      let minRem = 100;
+      let hasAny = false;
+      const pushPool = (label, p5, r5, pW, rW) => {
+        const parts = [];
+        if (typeof p5 === 'number' && Number.isFinite(p5)) {
+          const v = Math.max(0, Math.min(100, p5));
+          parts.push(`5h ${fmtNum(v)}%${r5 ? `(${r5})` : ''}`);
+          minRem = Math.min(minRem, v);
+          hasAny = true;
+        }
+        if (typeof pW === 'number' && Number.isFinite(pW)) {
+          const v = Math.max(0, Math.min(100, pW));
+          parts.push(`${zh ? '周' : 'W'} ${fmtNum(v)}%${rW ? `(${rW})` : ''}`);
+          minRem = Math.min(minRem, v);
+          hasAny = true;
+        }
+        if (parts.length > 0) sLines.push(`• ${label}：${parts.join(' · ')}`);
+      };
+      pushPool('Gemini', snapActive.gemini5hPct, snapActive.gemini5hResetText, snapActive.geminiWeeklyPct, snapActive.geminiWeeklyResetText);
+      pushPool('Claude/GPT', snapActive.claude5hPct, snapActive.claude5hResetText, snapActive.claudeWeeklyPct, snapActive.claudeWeeklyResetText);
+      if (!hasAny) {
+        pushPool(zh ? '主池' : 'Main', snapActive.fiveHourPct, snapActive.fiveHourResetText, snapActive.weeklyPct, snapActive.weeklyResetText);
+      }
+      if (typeof snapActive.availableCredits === 'number' && snapActive.availableCredits > 0) {
+        sLines.push(`AI Credits：${Math.round(snapActive.availableCredits).toLocaleString()}`);
+      }
+      if (hasAny) {
+        const usedPct = Math.max(0, Math.min(100, 100 - minRem));
+        const { tierIdx, tierText } = pickTier(usedPct);
+        return {
+          hasQuota: false,
+          usedPct: Math.round(usedPct),
+          remPct: Math.round(minRem),
+          summary: sLines.join('\n'),
+          tierIdx,
+          tierText,
+        };
+      }
     }
 
     const ctxMax = Number(info?.maxContextTokens || info?.contextMax || 0);
@@ -2220,17 +2437,21 @@
     const prevBodyScrollTop = pop.querySelector('.ag-cs-ctx-body')?.scrollTop || 0;
 
     pop.innerHTML = `
-      <div class="ag-cs-ctx-top-bar">
-        <div class="ag-cs-ctx-title-wrap">
-          <span class="ag-cs-ctx-title">${escapeHtml(ui.popoverTitle || 'Context & Token HUD')}</span>
-          <span class="ag-cs-ctx-model-badge">${escapeHtml(modelName)}</span>
-          ${statusBadgeHtml}
+      <div class="ag-cs-ctx-header">
+        <div class="ag-cs-ctx-top-bar">
+          <div class="ag-cs-ctx-title-wrap">
+            <span class="ag-cs-ctx-title">${escapeHtml(ui.popoverTitle || 'Context & Token HUD')}</span>
+          </div>
+          <div class="ag-cs-ctx-actions">
+            <button type="button" class="ag-cs-ctx-act-btn" data-ctx-act="compact" title="${escapeHtml(ui.compactBtnTitle || 'Fill /compact into composer')}">/compact</button>
+            <button type="button" class="ag-cs-ctx-act-btn" data-ctx-act="copy" title="${escapeHtml(ui.copyBtnTitle || 'Copy telemetry report')}">${escapeHtml(ui.copyBtnLabel || 'Copy')}</button>
+            <button type="button" class="ag-cs-ctx-act-btn" data-ctx-act="refresh" title="${escapeHtml(ui.refreshBtnTitle || 'Refresh telemetry')}">↻</button>
+            <button type="button" class="ag-cs-ctx-act-btn is-close" data-ctx-act="close" title="${escapeHtml(ui.closeBtnTitle || 'Close')}">×</button>
+          </div>
         </div>
-        <div class="ag-cs-ctx-actions">
-          <button type="button" class="ag-cs-ctx-act-btn" data-ctx-act="compact" title="${escapeHtml(ui.compactBtnTitle || 'Fill /compact into composer')}">/compact</button>
-          <button type="button" class="ag-cs-ctx-act-btn" data-ctx-act="copy" title="${escapeHtml(ui.copyBtnTitle || 'Copy telemetry report')}">${escapeHtml(ui.copyBtnLabel || 'Copy')}</button>
-          <button type="button" class="ag-cs-ctx-act-btn" data-ctx-act="refresh" title="${escapeHtml(ui.refreshBtnTitle || 'Refresh telemetry')}">↻</button>
-          <button type="button" class="ag-cs-ctx-act-btn is-close" data-ctx-act="close" title="${escapeHtml(ui.closeBtnTitle || 'Close')}">×</button>
+        <div class="ag-cs-ctx-model-row">
+          <span class="ag-cs-ctx-model-badge" title="${escapeHtml(modelName)}">${escapeHtml(modelName)}</span>
+          ${statusBadgeHtml}
         </div>
       </div>
       <div class="ag-cs-ctx-hero">
@@ -2624,13 +2845,20 @@
           if (mKey) knownModelMaxCtx.set(mKey, analyzed.maxContextTokens);
         }
         if (analyzed && analyzed.calls > 0 && typeof usageCore.analyzeTrajectoryForUsage === 'function') {
-          try {
-            const rec = usageCore.analyzeTrajectoryForUsage(res, sum, cascadeId);
-            if (rec) {
-              usageRecords.set(cascadeId, rec);
-              if (isCloud || cloudOnlyCascadeIds.has(cascadeId)) saveUsageCache();
-            }
-          } catch {}
+          // Avoid re-walking the full trajectory on every streaming tick; refresh usage rollup
+          // immediately when a turn settles or at most every 15s while streaming.
+          const prevRollupAt = entry.lastUsageRollupAt || 0;
+          const justSettled = Boolean(entry.lastRunning && !running);
+          if (!running || justSettled || !usageRecords.has(cascadeId) || Date.now() - prevRollupAt >= 15000) {
+            try {
+              const rec = usageCore.analyzeTrajectoryForUsage(res, sum, cascadeId);
+              if (rec) {
+                usageRecords.set(cascadeId, rec);
+                entry.lastUsageRollupAt = Date.now();
+                if (isCloud || cloudOnlyCascadeIds.has(cascadeId)) saveUsageCache();
+              }
+            } catch {}
+          }
         }
 
         if (childMetaList.length > 0 && typeof usageCore.attachSubagentSummaries === 'function') {
@@ -3264,16 +3492,16 @@
     syncNekoDockVideo(crabState.root.getAttribute('data-ag-cs-mood') || 'idle');
     renderQuotaCard(q);
 
-    // Refresh quota data in background if missing or older than 30s, then update open bubble in place
-    if (!cachedQuotaData || Date.now() - lastQuotaFetchAt > 30000) {
-      fetchQuotaData(false)
+    // Refresh quota data immediately if missing or older than 3s, then update open bubble in place
+    if (!cachedQuotaData || Date.now() - lastQuotaFetchAt > 3000) {
+      fetchQuotaData(true)
         .then(() => {
           if (destroyed || !crabState.bubble) return;
           if (crabState.bubble.getAttribute('data-open') === '1' && crabState.bubbleVariant === 'quota') {
             const freshQ = buildQuotaDisplayInfo(crabState.lastInfo, crabState.anchor);
             renderQuotaCard(freshQ);
           }
-          syncNekoToDesktop(crabState.lastInfo, false);
+          syncNekoToDesktop(crabState.lastInfo, true);
         })
         .catch(() => {});
     }
@@ -3585,9 +3813,10 @@
     }, 36000 + Math.random() * 20000);
   }
 
-  function openNekoContextMenu(clientX, clientY) {
+  function openNekoContextMenu(clientX, clientY, skipRequestList = false) {
     closeNekoMenu();
     if (!document.body) return;
+    crabState.menuPos = { x: clientX, y: clientY };
     const zh = isZh();
     const menu = document.createElement('div');
     menu.className = 'ag-cs-neko-menu';
@@ -3601,6 +3830,108 @@
       if (bubbleKind) showNekoBubble(getNekoLine(bubbleKind));
     };
 
+    if (!skipRequestList) {
+      sendAccountAction({ type: 'requestList' });
+      if (!cachedQuotaData || Date.now() - lastQuotaFetchAt > 15000) {
+        fetchQuotaData(false)
+          .then(() => {
+            if (!destroyed) syncNekoToDesktop(crabState.lastInfo, true);
+          })
+          .catch(() => {});
+      }
+    }
+    const accList = Array.isArray(accountsSnapshot?.accounts) ? accountsSnapshot.accounts : [];
+    const accMenuItems = [];
+    accMenuItems.push({ group: zh ? '🔑 账号与额度调度' : '🔑 Accounts & Quota' });
+    if (accList.length === 0) {
+      accMenuItems.push({
+        label: zh ? '📸 录入当前登录账号凭证' : '📸 Capture Current Account',
+        action: () => {
+          sendAccountAction({ type: 'captureCurrent' });
+          showNekoBubble(zh ? '正在录入当前账号凭证快照…' : 'Capturing current account…', 3000);
+        },
+      });
+    } else {
+      for (const acc of accList) {
+        const targetEmail = String(acc.email || '');
+        const label = String(acc.menuLabel || targetEmail);
+        accMenuItems.push({
+          accountCard: acc,
+          label,
+          active: Boolean(acc.isActive),
+          action: () => {
+            if (acc.isActive) {
+              showNekoQuotaBubble();
+              return;
+            }
+            if (!acc.hasSnapshot) {
+              showNekoBubble(
+                zh
+                  ? `即将保存当前账号并重启进入登录页，请在浏览器点选 ${targetEmail} 登录一次…`
+                  : `Restarting to sign in ${targetEmail}…`,
+                4500
+              );
+              sendAccountAction({ type: 'loginNew', email: targetEmail });
+              return;
+            }
+            showNekoBubble(zh ? `正在关闭 Antigravity 并切号至 ${targetEmail}…` : `Switching to ${targetEmail}…`, 4500);
+            sendAccountAction({ type: 'switchAccount', email: targetEmail });
+          },
+        });
+      }
+      accMenuItems.push({
+        label: zh ? '➕ 登录并录入新账号' : '➕ Sign In & Capture New Account',
+        action: () => {
+          showNekoBubble(zh ? '正在保存当前号并重启进入登录页…' : 'Restarting to sign in new account…', 4500);
+          sendAccountAction({ type: 'loginNew', email: '' });
+        },
+      });
+      accMenuItems.push({
+        label: zh ? '📸 捕获/刷新当前登录账号快照' : '📸 Capture / Refresh Current Account Snapshot',
+        action: () => {
+          sendAccountAction({ type: 'captureCurrent' });
+          showNekoBubble(zh ? '正在捕获/刷新当前登录账号快照…' : 'Refreshing current account snapshot…', 2800);
+        },
+      });
+      accMenuItems.push({
+        label: zh ? '🔁 刷新全部账号额度' : '🔁 Refresh All Quotas',
+        action: () => {
+          sendAccountAction({ type: 'refreshAll' });
+          showNekoBubble(zh ? '正在刷新全部账号额度…' : 'Refreshing all accounts…', 2800);
+        },
+      });
+      const autoOn = accountsSnapshot?.autoSwitchEnabled !== false;
+      accMenuItems.push({
+        label: (autoOn ? '☑ ' : '☐ ') + (zh ? '额度耗尽自动切号' : 'Auto-Switch on Empty Quota'),
+        action: () => {
+          sendAccountAction({ type: 'setAutoSwitch', enabled: !autoOn });
+        },
+      });
+      const activeAccObj = accList.find((a) => a && a.isActive);
+      if (activeAccObj && activeAccObj.email) {
+        const curPrio = Boolean(activeAccObj.priority);
+        accMenuItems.push({
+          label: (curPrio ? '★ ' : '☆ ') + (zh ? (curPrio ? '取消当前号优先使用' : '设当前号为优先使用') : (curPrio ? 'Unpin Priority Account' : 'Set Current as Priority')),
+          action: () => {
+            sendAccountAction({ type: 'togglePriority', email: String(activeAccObj.email) });
+            showNekoBubble(
+              curPrio
+                ? (zh ? `已取消 ${activeAccObj.email} 的优先使用标记` : `Unpinned ${activeAccObj.email}`)
+                : (zh ? `⭐ 已将 ${activeAccObj.email} 设为优先使用（5h恢复自动切回）` : `⭐ Priority set: ${activeAccObj.email}`),
+              3000
+            );
+          },
+        });
+      }
+      const prioRetOn = accountsSnapshot?.priorityReturnEnabled !== false;
+      accMenuItems.push({
+        label: (prioRetOn ? '☑ ' : '☐ ') + (zh ? '优先号5h恢复自动切回' : 'Auto-Return Priority on 5h Reset'),
+        action: () => {
+          sendAccountAction({ type: 'setPriorityReturn', enabled: !prioRetOn });
+        },
+      });
+    }
+
     const items = [
       {
         label: zh ? '💰 看看额度用量' : '💰 Check Quota Usage',
@@ -3608,6 +3939,8 @@
           showNekoQuotaBubble();
         },
       },
+      { sep: true },
+      ...accMenuItems,
       { sep: true },
       {
         label: zh ? '✨ 智能随动 · 20动作轮播 (默认)' : '✨ Auto Dynamic · 20 Actions',
@@ -3704,8 +4037,57 @@
       }
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'ag-cs-neko-menu-item' + (it.active ? ' is-active' : '');
-      btn.textContent = it.label;
+      if (it.accountCard) {
+        const acc = it.accountCard;
+        const tierRaw = String(acc.tierBadge || acc.planName || acc.tierName || '').trim().toUpperCase();
+        const tierNorm = tierRaw.includes('ULTRA') ? 'ULTRA' : tierRaw.includes('PRO') ? 'PRO' : (tierRaw.includes('TEAM') || tierRaw.includes('ENTERPRISE')) ? 'TEAM' : tierRaw ? (tierRaw.includes('FREE') ? 'FREE' : tierRaw.slice(0, 8)) : '';
+        const tierCls = tierNorm === 'ULTRA' ? 'is-ultra' : tierNorm === 'PRO' ? 'is-pro' : tierNorm === 'TEAM' ? 'is-team' : 'is-free';
+        const renderPoolRow = (tag, tagCls, p5Val, r5Raw, pWVal, rWRaw) => {
+          const p5 = typeof p5Val === 'number' ? Math.max(0, Math.min(100, p5Val)) : null;
+          const pW = typeof pWVal === 'number' ? Math.max(0, Math.min(100, pWVal)) : null;
+          if (p5 == null && pW == null) return '';
+          const barPct = p5 != null ? p5 : pW;
+          const warnMin = p5 != null && pW != null ? Math.min(p5, pW) : barPct;
+          const barCls = warnMin <= 10 ? 'is-danger' : warnMin <= 30 ? 'is-warn' : 'is-ok';
+          const r5 = r5Raw ? `(${escapeHtml(r5Raw)})` : '';
+          const rW = rWRaw ? `(${escapeHtml(rWRaw)})` : '';
+          const parts = [];
+          if (p5 != null) parts.push(`5h ${Math.round(p5)}%${r5}`);
+          if (pW != null) parts.push(`${zh ? '周' : 'W'} ${Math.round(pW)}%${rW}`);
+          return (
+            `<div class="ag-cs-acc-row2">` +
+              `<span class="ag-cs-acc-pool-tag ${tagCls}">${tag}</span>` +
+              `<span class="ag-cs-acc-bar"><span class="ag-cs-acc-bar-fill ${barCls}" style="width:${Math.round(barPct)}%"></span></span>` +
+              `<span class="ag-cs-acc-qtxt">${parts.join(' · ')}</span>` +
+            `</div>`
+          );
+        };
+        const gemRow = renderPoolRow('Gem', 'is-gem', acc.gemini5hPct, acc.gemini5hResetText, acc.geminiWeeklyPct, acc.geminiWeeklyResetText);
+        const clRow = renderPoolRow('C/G', 'is-cg', acc.claude5hPct, acc.claude5hResetText, acc.claudeWeeklyPct, acc.claudeWeeklyResetText);
+        let rowsHtml = gemRow + clRow;
+        if (!rowsHtml) {
+          const fbRow = renderPoolRow(zh ? '主池' : 'Main', 'is-gem', acc.fiveHourPct, acc.fiveHourResetText, acc.weeklyPct, acc.weeklyResetText);
+          rowsHtml = fbRow || `<div class="ag-cs-acc-row2"><span class="ag-cs-acc-qtxt is-muted">${zh ? '暂无额度缓存' : 'No quota cached'}</span></div>`;
+        }
+        const metaTxt = acc.updatedAgeText
+          ? `${acc.sourceLabel ? `${escapeHtml(acc.sourceLabel)}·` : ''}${escapeHtml(acc.updatedAgeText)}`
+          : '';
+        btn.className = 'ag-cs-neko-menu-item ag-cs-neko-acc-item' + (it.active ? ' is-active' : '');
+        btn.innerHTML =
+          `<div class="ag-cs-acc-row1">` +
+            `<span class="ag-cs-acc-dot ${it.active ? 'is-active' : acc.hasSnapshot ? 'is-saved' : 'is-unsaved'}"></span>` +
+            `<span class="ag-cs-acc-email">${escapeHtml(String(acc.email || ''))}</span>` +
+            (tierNorm ? `<span class="ag-cs-acc-pill ${tierCls}">${escapeHtml(tierNorm)}</span>` : '') +
+            (acc.priority ? `<span class="ag-cs-acc-pill is-priority">${zh ? '★ 优先' : '★ PRIO'}</span>` : '') +
+            (it.active ? `<span class="ag-cs-acc-pill is-cur">${zh ? '当前' : 'NOW'}</span>` : '') +
+            `<span class="ag-cs-acc-pill ${acc.hasSnapshot ? 'is-saved' : 'is-unsaved'}">${acc.hasSnapshot ? (zh ? '已存快照' : 'Saved') : (zh ? '未存 · 登录' : 'Sign In')}</span>` +
+            (metaTxt ? `<span class="ag-cs-acc-meta">${metaTxt}</span>` : '') +
+          `</div>` +
+          rowsHtml;
+      } else {
+        btn.className = 'ag-cs-neko-menu-item' + (it.active ? ' is-active' : '');
+        btn.textContent = it.label;
+      }
       btn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         closeNekoMenu();
@@ -4420,15 +4802,17 @@
       let quotaUsedPct = -1;
       let quotaSummary = '';
       try {
-        if (!cachedQuotaData || Date.now() - lastQuotaFetchAt > 60000) {
-          fetchQuotaData(false)
+        const quotaPollMs = 25000;
+        if (!cachedQuotaData || Date.now() - lastQuotaFetchAt > quotaPollMs || info?.hasError) {
+          fetchQuotaData(Boolean(info?.hasError))
             .then(() => {
               if (!destroyed) syncNekoToDesktop(crabState.lastInfo, false);
             })
             .catch(() => {});
         }
         const qInfo = buildQuotaDisplayInfo(info, crabState.anchor);
-        if (qInfo && qInfo.usedPct >= 0) {
+        // 仅在真正拿到实测额度(hasQuota)时才同步给桌面宠物，绝不把上下文占用/加载中占位符覆盖到桌面宠物额度
+        if (qInfo && qInfo.hasQuota && qInfo.usedPct >= 0) {
           quotaUsedPct = qInfo.usedPct;
           quotaSummary = qInfo.summary;
         }
@@ -4735,7 +5119,8 @@
         }
       }
       const stopSel =
-        '[data-testid="stop-button"], [data-testid="cancel-cascade-button"], ' +
+        '[data-testid="stop-button"], [data-testid="input-cancel-button"], [data-testid="cancel-cascade-button"], ' +
+        '[data-testid="running-row-stop"], [data-testid="running-confirm-stop"], ' +
         'button[aria-label*="Stop generating"], button[aria-label*="停止生成"]';
       const cv = activeCard?.closest?.('[data-testid="conversation-view"]');
       if (cv && cv.querySelector && cv.querySelector(stopSel)) {
@@ -4892,6 +5277,12 @@
           mascotCore.takeMoment(crabState.stage, 'attention', now);
           triggerNekoSquash(0.6);
           needsStep = true;
+          // 任务刚结束时立即强制拉取一次最新额度，确保扣减后秒级同步到宠物与账号列表
+          fetchQuotaData(true)
+            .then(() => {
+              if (!destroyed) syncNekoToDesktop(crabState.lastInfo, false);
+            })
+            .catch(() => {});
         } else {
           crabState.taskDoneState = '';
         }
@@ -4936,7 +5327,10 @@
     let foundContainer = null;
     let foundCascadeId = '';
     let foundStepIdx = -1;
+    let foundMaxStepIdx = -1;
     let foundStepTimeSec = 0;
+    let hasRunningStep = false;
+    let isEmptySteps = false;
 
     const readStepIndexFromObj = (obj) => {
       if (!obj || typeof obj !== 'object') return -1;
@@ -4962,9 +5356,15 @@
           if (!foundCascadeId && typeof p.cascadeId === 'string' && p.cascadeId) {
             foundCascadeId = p.cascadeId;
           }
+          if (p.status === 1 || p.status === 2 || p.step?.status === 1 || p.step?.status === 2) {
+            hasRunningStep = true;
+          }
           if (foundStepIdx < 0) {
             const directIdx = readStepIndexFromObj(p);
-            if (directIdx >= 0) foundStepIdx = directIdx;
+            if (directIdx >= 0) {
+              foundStepIdx = directIdx;
+              if (directIdx > foundMaxStepIdx) foundMaxStepIdx = directIdx;
+            }
           }
           if (!foundContainer && p.container && Array.isArray(p.container.steps)) {
             foundContainer = p.container;
@@ -4973,14 +5373,26 @@
             }
             if (foundStepIdx < 0) {
               const cIdx = readStepIndexFromObj(p.container);
-              if (cIdx >= 0) foundStepIdx = cIdx;
+              if (cIdx >= 0) {
+                foundStepIdx = cIdx;
+                if (cIdx > foundMaxStepIdx) foundMaxStepIdx = cIdx;
+              }
+            }
+            if (p.container.steps.length === 0) {
+              isEmptySteps = true;
             }
             let hasCheckpoint = false;
             let hasPlannerResp = false;
             let checkpointStepIdx = -1;
             for (const s of p.container.steps) {
+              if (s?.status === 1 || s?.status === 2) {
+                hasRunningStep = true;
+              }
               const sIdx = readStepIndexFromObj(s);
-              if (foundStepIdx < 0 && sIdx >= 0) foundStepIdx = sIdx;
+              if (sIdx >= 0) {
+                if (foundStepIdx < 0) foundStepIdx = sIdx;
+                if (sIdx > foundMaxStepIdx) foundMaxStepIdx = sIdx;
+              }
               if (s?.step?.case === 'checkpoint') {
                 hasCheckpoint = true;
                 if (sIdx >= 0) checkpointStepIdx = sIdx;
@@ -4996,7 +5408,10 @@
               container: foundContainer,
               cascadeId: foundCascadeId,
               stepIndex: foundStepIdx,
+              maxStepIndex: foundMaxStepIdx >= 0 ? foundMaxStepIdx : foundStepIdx,
               stepTimeSec: foundStepTimeSec,
+              hasRunningStep,
+              isEmptySteps,
               isCheckpointOnly: hasCheckpoint && !hasPlannerResp,
               checkpointStepIdx,
             };
@@ -5006,12 +5421,15 @@
       }
       fEl = fEl.parentElement;
     }
-    if (foundCascadeId || foundStepIdx >= 0 || foundStepTimeSec > 0) {
+    if (foundCascadeId || foundStepIdx >= 0 || foundStepTimeSec > 0 || hasRunningStep) {
       return {
         container: null,
         cascadeId: foundCascadeId,
         stepIndex: foundStepIdx,
+        maxStepIndex: foundMaxStepIdx >= 0 ? foundMaxStepIdx : foundStepIdx,
         stepTimeSec: foundStepTimeSec,
+        hasRunningStep,
+        isEmptySteps,
       };
     }
     return null;
@@ -5110,6 +5528,25 @@
     const otherTargets = [];
     const otherByContainer = new Map();
 
+    const mergeFiberInfo = (prevFi, nextFi) => {
+      if (!prevFi) return nextFi || null;
+      if (!nextFi) return prevFi;
+      return {
+        container: nextFi.container || prevFi.container || null,
+        cascadeId: nextFi.cascadeId || prevFi.cascadeId || '',
+        stepIndex: prevFi.stepIndex >= 0 ? prevFi.stepIndex : nextFi.stepIndex,
+        maxStepIndex: Math.max(
+          prevFi.maxStepIndex ?? prevFi.stepIndex ?? -1,
+          nextFi.maxStepIndex ?? nextFi.stepIndex ?? -1
+        ),
+        stepTimeSec: prevFi.stepTimeSec > 0 ? prevFi.stepTimeSec : nextFi.stepTimeSec,
+        hasRunningStep: Boolean(prevFi.hasRunningStep || nextFi.hasRunningStep),
+        isEmptySteps: Boolean(!prevFi.container && nextFi.isEmptySteps),
+        isCheckpointOnly: Boolean(nextFi.isCheckpointOnly ?? prevFi.isCheckpointOnly),
+        checkpointStepIdx: (nextFi.checkpointStepIdx ?? -1) >= 0 ? nextFi.checkpointStepIdx : (prevFi.checkpointStepIdx ?? -1),
+      };
+    };
+
     for (const resp of allResps) {
       const host = resp.closest('[data-turn-content]') || resp.parentElement || resp;
       const fiberInfo = extractFiberTurnContainer(resp);
@@ -5130,18 +5567,14 @@
           const existing = mainByContainer.get(containerRef);
           existing.host = host;
           existing.resp = resp;
-          if (fiberInfo && fiberInfo.stepIndex >= 0 && existing.fiberInfo.stepIndex < 0) {
-            existing.fiberInfo = fiberInfo;
-          }
+          existing.fiberInfo = mergeFiberInfo(existing.fiberInfo, fiberInfo);
           continue;
         }
         if (item.domTurnGroup >= 0 && mainByDomGroup.has(item.domTurnGroup)) {
           const existing = mainByDomGroup.get(item.domTurnGroup);
           existing.host = host;
           existing.resp = resp;
-          if (containerRef && !existing.fiberInfo?.container) {
-            existing.fiberInfo = fiberInfo;
-          }
+          existing.fiberInfo = mergeFiberInfo(existing.fiberInfo, fiberInfo);
           if (containerRef) mainByContainer.set(containerRef, existing);
           continue;
         }
@@ -5154,6 +5587,7 @@
           const existing = otherByContainer.get(containerRef);
           existing.host = host;
           existing.resp = resp;
+          existing.fiberInfo = mergeFiberInfo(existing.fiberInfo, fiberInfo);
           continue;
         }
         otherTargets.push(item);
@@ -5176,7 +5610,7 @@
     const activeSet = new Set();
 
     const renderBadgeOnHost = (host, t) => {
-      if (!host || !t) return;
+      if (!host || !t || t.inProgress) return;
       let bar = host.querySelector(':scope > .ag-cs-turn-bar') || host.querySelector('.ag-cs-turn-bar');
       if (!bar) {
         bar = document.createElement('div');
@@ -5259,7 +5693,22 @@
       }
     }
 
+    const convoRunning = Boolean(
+      data.isRunning || data.isThinking || getDomConvoSignal(data.cascadeId).domRunning
+    );
+    const isTargetInProgress = (target) => {
+      const fi = target?.fiberInfo;
+      return Boolean(fi?.hasRunningStep || fi?.isEmptySteps);
+    };
+
     const hasIndexedTurns = turns.some((td) => td.userStepIdx >= 0);
+    const hasFiberLocator = (fi) =>
+      Boolean(
+        fi &&
+          ((typeof fi.stepIndex === 'number' && fi.stepIndex >= 0 && hasIndexedTurns) ||
+            (typeof fi.stepTimeSec === 'number' && fi.stepTimeSec > 0))
+      );
+
     const matchTurnByFiber = (fiberInfo) => {
       if (!fiberInfo) return null;
       if (typeof fiberInfo.stepIndex === 'number' && fiberInfo.stepIndex >= 0 && hasIndexedTurns) {
@@ -5290,44 +5739,112 @@
 
     // Prefer exact Fiber step/timestamp binding; keep only the final host per turn
     const turnToHost = new Map();
-    const matchedTargets = turnTargets.map((target) => ({ target, turn: matchTurnByFiber(target.fiberInfo) }));
+    const matchedTargets = [];
+    const fiberClaimedTurns = new Map();
+    for (let idx = 0; idx < turnTargets.length; idx++) {
+      const target = turnTargets[idx];
+      const inProg = isTargetInProgress(target);
+      let turn = matchTurnByFiber(target.fiberInfo);
+      if (turn && fiberClaimedTurns.has(turn.turn)) {
+        const prev = fiberClaimedTurns.get(turn.turn).target;
+        const diffDomGroup =
+          prev.domTurnGroup >= 0 && target.domTurnGroup >= 0 && target.domTurnGroup > prev.domTurnGroup;
+        const diffContainer = Boolean(
+          prev.fiberInfo?.container &&
+            target.fiberInfo?.container &&
+            prev.fiberInfo.container !== target.fiberInfo.container
+        );
+        const beyondLastStep =
+          typeof target.fiberInfo?.stepIndex === 'number' &&
+          target.fiberInfo.stepIndex >= 0 &&
+          typeof turn.lastStepIdx === 'number' &&
+          turn.lastStepIdx >= 0 &&
+          target.fiberInfo.stepIndex > turn.lastStepIdx;
+        if (diffDomGroup || diffContainer || beyondLastStep || inProg) {
+          turn = null;
+        }
+      }
+      if (turn) {
+        fiberClaimedTurns.set(turn.turn, { target, idx });
+      }
+      matchedTargets.push({
+        target,
+        turn,
+        idx,
+        inProg,
+        hasLocator: hasFiberLocator(target.fiberInfo),
+      });
+    }
+
     const anyFiberMatched = matchedTargets.some((m) => m.turn !== null);
 
-    if (anyFiberMatched && matchedTargets.every((m) => m.turn !== null)) {
-      for (const m of matchedTargets) {
-        turnToHost.set(m.turn.turn, { host: m.target.host, turn: m.turn });
-      }
-    } else if (anyFiberMatched) {
+    if (anyFiberMatched) {
       const usedTurnIds = new Set();
       for (const m of matchedTargets) {
         if (m.turn) {
-          turnToHost.set(m.turn.turn, { host: m.target.host, turn: m.turn });
           usedTurnIds.add(m.turn.turn);
+          if (!m.inProg && !m.turn.inProgress) {
+            turnToHost.set(m.turn.turn, { host: m.target.host, turn: m.turn });
+          } else {
+            turnToHost.delete(m.turn.turn);
+          }
         }
       }
-      const remainingTargets = matchedTargets
-        .filter((m) => {
-          if (m.turn) return false;
-          const fi = m.target.fiberInfo;
-          // If Fiber already has an exact stepIndex or timestamp that matched no turn,
-          // this DOM node is a non-LLM step (e.g. /compact checkpoint) — never attach a stale historical turn.
-          if (fi && hasIndexedTurns && typeof fi.stepIndex === 'number' && fi.stepIndex >= 0) return false;
-          if (fi && typeof fi.stepTimeSec === 'number' && fi.stepTimeSec > 0) return false;
-          return true;
-        })
-        .map((m) => m.target);
-      const remainingTurns = turns.filter((t) => !usedTurnIds.has(t.turn));
-      const count = Math.min(remainingTargets.length, remainingTurns.length);
-      for (let i = 0; i < count; i++) {
-        const target = remainingTargets[remainingTargets.length - count + i];
-        const t = remainingTurns[remainingTurns.length - count + i];
-        if (target && t) turnToHost.set(t.turn, { host: target.host, turn: t });
+
+      // Only fallback-match targets that genuinely lacked Fiber step/timestamp locators,
+      // are not in-progress, and strictly satisfy DOM chronological monotonicity between matched neighbors.
+      let segStart = 0;
+      while (segStart < matchedTargets.length) {
+        if (matchedTargets[segStart].turn !== null) {
+          segStart++;
+          continue;
+        }
+        let segEnd = segStart;
+        while (segEnd < matchedTargets.length && matchedTargets[segEnd].turn === null) {
+          segEnd++;
+        }
+        const leftTurnNum = segStart > 0 && matchedTargets[segStart - 1].turn ? matchedTargets[segStart - 1].turn.turn : 0;
+        const rightTurnNum =
+          segEnd < matchedTargets.length && matchedTargets[segEnd].turn ? matchedTargets[segEnd].turn.turn : Infinity;
+
+        const gapTargets = [];
+        for (let i = segStart; i < segEnd; i++) {
+          const m = matchedTargets[i];
+          if (m.inProg || m.hasLocator) continue;
+          if (convoRunning && i === matchedTargets.length - 1) continue;
+          gapTargets.push(m.target);
+        }
+
+        if (gapTargets.length > 0) {
+          const candidateTurns = turns.filter(
+            (t) => !usedTurnIds.has(t.turn) && !t.inProgress && t.turn > leftTurnNum && t.turn < rightTurnNum
+          );
+          const count = Math.min(gapTargets.length, candidateTurns.length);
+          for (let i = 0; i < count; i++) {
+            const target = leftTurnNum > 0 ? gapTargets[i] : gapTargets[gapTargets.length - count + i];
+            const t = leftTurnNum > 0 ? candidateTurns[i] : candidateTurns[candidateTurns.length - count + i];
+            if (target && t) {
+              turnToHost.set(t.turn, { host: target.host, turn: t });
+              usedTurnIds.add(t.turn);
+            }
+          }
+        }
+        segStart = segEnd;
       }
     } else {
-      const count = Math.min(turnTargets.length, turns.length);
+      const completedTurns = turns.filter((t) => !t.inProgress);
+      let eligibleTargets = turnTargets.filter((target, idx) => {
+        if (isTargetInProgress(target)) return false;
+        if (convoRunning && idx === turnTargets.length - 1) return false;
+        return true;
+      });
+      if (eligibleTargets.length > completedTurns.length) {
+        eligibleTargets = eligibleTargets.slice(0, completedTurns.length);
+      }
+      const count = Math.min(eligibleTargets.length, completedTurns.length);
       for (let i = 0; i < count; i++) {
-        const target = turnTargets[turnTargets.length - count + i];
-        const t = turns[turns.length - count + i];
+        const target = eligibleTargets[eligibleTargets.length - count + i];
+        const t = completedTurns[completedTurns.length - count + i];
         if (target && t) turnToHost.set(t.turn, { host: target.host, turn: t });
       }
     }
@@ -5352,6 +5869,7 @@
     let prevSubCtx = 0;
     for (let i = 0; i < otherTargets.length; i++) {
       const target = otherTargets[i];
+      if (isTargetInProgress(target)) continue;
       const steps = target.fiberInfo?.container?.steps;
       if (Array.isArray(steps) && steps.length > 0) {
         const fb = summarizeFiberSteps(steps, data.lastModel, prevSubCtx);
@@ -5466,8 +5984,10 @@
     let rimBar = card.querySelector('.ag-cs-hud-rim-progress');
     if (cfg.hudRimProgress === true) {
       if (composerShell) {
-        composerShell.setAttribute('data-ag-cs-rim', '1');
-        composerShell.style.setProperty('--ag-cs-rim-color', ring.color);
+        setAttrIfChanged(composerShell, 'data-ag-cs-rim', '1');
+        if (composerShell.style.getPropertyValue('--ag-cs-rim-color') !== ring.color) {
+          composerShell.style.setProperty('--ag-cs-rim-color', ring.color);
+        }
       }
       const rimHost = card.querySelector(':scope > div.relative.w-full') || card;
       if (rimHost) {
@@ -5485,8 +6005,12 @@
         const fill = rimBar.firstElementChild;
         if (fill) {
           const usedPct = Math.max(2, Math.min(100, 100 - ring.pct));
-          fill.style.width = `${usedPct.toFixed(1)}%`;
-          fill.style.background = ring.color;
+          const nextWidth = `${usedPct.toFixed(1)}%`;
+          if (fill.style.width !== nextWidth) fill.style.width = nextWidth;
+          if (fill._agCsRimBg !== ring.color) {
+            fill._agCsRimBg = ring.color;
+            fill.style.background = ring.color;
+          }
         }
       }
     } else {
@@ -5597,6 +6121,20 @@
     }
   }
 
+  function findEffortSpanInModelBtn(modelBtn) {
+    if (!modelBtn || !modelBtn.querySelectorAll) return { span: null, level: '' };
+    const spans = Array.from(modelBtn.querySelectorAll('span'));
+    let fallbackLeaf = null;
+    for (let i = spans.length - 1; i >= 0; i--) {
+      const sp = spans[i];
+      if (!sp || sp.childElementCount > 0) continue;
+      if (!fallbackLeaf) fallbackLeaf = sp;
+      const lvl = effortCore.normalizeEffortBadgeText(sp.textContent);
+      if (lvl) return { span: sp, level: lvl };
+    }
+    return { span: spans.length >= 2 ? fallbackLeaf : null, level: '' };
+  }
+
   function resolveModelEffortContext(modelBtn, badgeEl) {
     const readLiveBadgeEffort = (el) => {
       if (!el) return '';
@@ -5606,8 +6144,9 @@
       const attr = (el.getAttribute('data-ag-cs-effort') || '').trim().toLowerCase();
       if (attr) return attr;
       const btn = el.closest ? el.closest('[data-testid="model-selector-trigger"]') : null;
+      const dl = btn ? btn.getAttribute('data-model-label') || '' : '';
       const aria = btn ? btn.getAttribute('aria-label') || '' : '';
-      return effortCore.parseModelLabelEffort(aria).effort || '';
+      return effortCore.parseModelLabelEffort(dl || aria).effort || '';
     };
     let badgeEffort = readLiveBadgeEffort(badgeEl);
     if (!badgeEffort && modelBtn) {
@@ -5615,11 +6154,9 @@
       if (foundBadge) {
         badgeEffort = readLiveBadgeEffort(foundBadge);
       } else {
-        const spans = modelBtn.querySelectorAll('span');
-        const sub = spans.length >= 2 ? spans[spans.length - 1] : null;
-        if (sub && sub.childElementCount === 0) {
-          badgeEffort = readLiveBadgeEffort(sub);
-        }
+        const hit = findEffortSpanInModelBtn(modelBtn);
+        if (hit.level) badgeEffort = hit.level;
+        else if (hit.span) badgeEffort = readLiveBadgeEffort(hit.span);
       }
     }
     let fiberProps = null;
@@ -5638,8 +6175,10 @@
       }
     }
 
+    const groupedModels = fiberProps?.groupedModels || fiberProps?.userStatus?.cascadeModelConfigData?.groupedModels || null;
+    const extraMeta = { selectedModel: fiberProps?.selectedModel || null, groupedModels };
     const selectedLabel = fiberProps?.selectedModel?.label || getCurrentModelLabel(modelBtn?.closest?.('.surface-composer-card')) || '';
-    const resolved = effortCore.resolveClaudeEffortSteps(fiberProps?.modelOptions, selectedLabel, badgeEffort);
+    const resolved = effortCore.resolveClaudeEffortSteps(fiberProps?.modelOptions, selectedLabel, badgeEffort, extraMeta);
 
     const commitSelection = (opt, effortId, effortDisplay, fullLabel, onHostResolved) => {
       const hasRealModelSetter = Boolean(opt && fiberProps && typeof fiberProps.setSelectedModel === 'function');
@@ -5651,12 +6190,7 @@
       const syncBadgeDom = () => {
         let targetBadge = badgeEl && badgeEl.isConnected ? badgeEl : null;
         if (!targetBadge && modelBtn) {
-          targetBadge = modelBtn.querySelector('.ag-cs-effort-badge, [data-ag-cs-effort]');
-          if (!targetBadge) {
-            const spans = modelBtn.querySelectorAll('span');
-            const sub = spans.length >= 2 ? spans[spans.length - 1] : null;
-            if (sub && sub.childElementCount === 0) targetBadge = sub;
-          }
+          targetBadge = modelBtn.querySelector('.ag-cs-effort-badge, [data-ag-cs-effort]') || findEffortSpanInModelBtn(modelBtn).span;
         }
         let resolvedDisplay = effortDisplay;
         if (targetBadge) {
@@ -5697,6 +6231,7 @@
       baseName: resolved.baseName,
       steps: resolved.steps,
       selectedIdx: resolved.selectedIdx,
+      extraMeta,
       selectStep(step, onHostResolved) {
         if (!step) return;
         commitSelection(step.option, step.id, step.display, step.option?.label, onHostResolved);
@@ -6312,7 +6847,13 @@
       renderCodexEffortPopover(pop, ctx, lang);
     } else {
       // Liang Wufeng / Performance Slider style (mobius/dsh-performance-slider)
-      const perfCtx = effortCore.resolvePerformancePresets(ctx.fiberProps?.modelOptions, ctx.selectedLabel, ctx.badgeEffort, lang);
+      const perfCtx = effortCore.resolvePerformancePresets(
+        ctx.fiberProps?.modelOptions,
+        ctx.selectedLabel,
+        ctx.badgeEffort,
+        lang,
+        ctx.extraMeta
+      );
       const presets = perfCtx.presets;
       const totalPresets = presets.length;
       const maxFrame = effortCore.PERF_FRAME_COUNT - 1;
@@ -6726,7 +7267,7 @@
     for (const ed of editors) {
       const host = ed.parentElement;
       if (!host) continue;
-      host.setAttribute('data-ag-cs-caret-host', '1');
+      setAttrIfChanged(host, 'data-ag-cs-caret-host', '1');
       let caret = host.querySelector('.ag-cs-smooth-caret');
       if (!caret) {
         caret = document.createElement('div');
@@ -6737,10 +7278,16 @@
       }
 
       const isFocused = activeEl === ed || (activeEl && ed.contains && ed.contains(activeEl));
+      if (!isFocused) {
+        removeAttrIfPresent(caret, 'data-ag-cs-caret-visible');
+        removeAttrIfPresent(ed, 'data-ag-cs-smooth-caret');
+        continue;
+      }
+
       const measured = measureEditorCaretBox(ed);
       if (!measured || !measured.collapsed) {
-        caret.removeAttribute('data-ag-cs-caret-visible');
-        ed.removeAttribute('data-ag-cs-smooth-caret');
+        removeAttrIfPresent(caret, 'data-ag-cs-caret-visible');
+        removeAttrIfPresent(ed, 'data-ag-cs-smooth-caret');
         continue;
       }
 
@@ -6753,6 +7300,7 @@
       const isNowEmpty = cleanText.length === 0 && ed.querySelectorAll('p, div').length <= 1;
       const prev = caretPrevState.get(caret);
       const clearedToEmpty = Boolean(prev && prev.empty === false && isNowEmpty);
+      const posChanged = !prev || prev.x !== x || prev.y !== y || prev.h !== h;
 
       if ((isFocused && !wasVisible) || clearedToEmpty) {
         caret.style.transition = 'none';
@@ -6760,30 +7308,25 @@
         caret.style.height = `${h}px`;
         void caret.offsetWidth;
         caret.style.transition = '';
-      } else {
+      } else if (posChanged) {
         caret.style.transform = `translate3d(${x}px, ${y}px, 0)`;
         caret.style.height = `${h}px`;
       }
       caretPrevState.set(caret, { x, y, h, empty: isNowEmpty });
 
-      if (isFocused) {
-        caret.setAttribute('data-ag-cs-caret-visible', '1');
-        ed.setAttribute('data-ag-cs-smooth-caret', '1');
-        if (isTypingEvent) {
-          caret.setAttribute('data-ag-cs-caret-typing', '1');
-          if (caretTypingTimer) clearTimeout(caretTypingTimer);
-          caretTypingTimer = setTimeout(() => {
-            caretTypingTimer = null;
-            if (caret.isConnected) caret.removeAttribute('data-ag-cs-caret-typing');
-          }, 420);
-        } else if (prev && (prev.x !== x || prev.y !== y) && typeof caret.getAnimations === 'function') {
-          for (const anim of caret.getAnimations()) {
-            if (anim && anim.animationName === 'ag-cs-caret-blink') anim.currentTime = 0;
-          }
+      setAttrIfChanged(caret, 'data-ag-cs-caret-visible', '1');
+      setAttrIfChanged(ed, 'data-ag-cs-smooth-caret', '1');
+      if (isTypingEvent) {
+        setAttrIfChanged(caret, 'data-ag-cs-caret-typing', '1');
+        if (caretTypingTimer) clearTimeout(caretTypingTimer);
+        caretTypingTimer = setTimeout(() => {
+          caretTypingTimer = null;
+          if (caret.isConnected) removeAttrIfPresent(caret, 'data-ag-cs-caret-typing');
+        }, 420);
+      } else if (prev && (prev.x !== x || prev.y !== y) && typeof caret.getAnimations === 'function') {
+        for (const anim of caret.getAnimations()) {
+          if (anim && anim.animationName === 'ag-cs-caret-blink') anim.currentTime = 0;
         }
-      } else {
-        caret.removeAttribute('data-ag-cs-caret-visible');
-        ed.removeAttribute('data-ag-cs-smooth-caret');
       }
     }
   }
@@ -6826,8 +7369,9 @@
     const composerShell = card.closest('#antigravity\\.agentSidePanelInputBox') || card.parentElement;
     let hasLowerClearance = false;
 
-    // 0a. Active running-items-panel directly above composer card inside composerShell
+    // 0a. Active running-items-panel & top toolbar / banners directly above composer card inside composerShell
     if (composerShell) {
+      const cardRect = active && typeof card.getBoundingClientRect === 'function' ? card.getBoundingClientRect() : null;
       for (const ch of Array.from(composerShell.children)) {
         if (ch === card) break;
         const panel =
@@ -6835,7 +7379,22 @@
             ? ch
             : ch.querySelector?.('[data-testid="running-items-panel"]');
         const isActivePanel = Boolean(panel && String(panel.className || '').includes('grid-rows-[1fr]'));
-        const shouldClear = active && isActivePanel && !hasLowerClearance;
+        const topToolbar =
+          ch.getAttribute?.('data-testid') === 'input-box-bottom-toolbar'
+            ? ch
+            : ch.querySelector?.('[data-testid="input-box-bottom-toolbar"]');
+        let overlapsTopToolbar = false;
+        if (active && topToolbar && cardRect && cardRect.width > 0 && typeof topToolbar.getBoundingClientRect === 'function') {
+          const petLeft = cardRect.right - 118;
+          for (const btn of Array.from(topToolbar.querySelectorAll('button, [data-testid]'))) {
+            const br = typeof btn.getBoundingClientRect === 'function' ? btn.getBoundingClientRect() : null;
+            if (br && br.width > 0 && br.height > 0 && br.right > petLeft) {
+              overlapsTopToolbar = true;
+              break;
+            }
+          }
+        }
+        const shouldClear = active && (isActivePanel || overlapsTopToolbar) && !hasLowerClearance;
         setCrabClearanceAttr(ch, 'data-ag-cs-queued', shouldClear);
         if (shouldClear) hasLowerClearance = true;
       }
@@ -6854,6 +7413,14 @@
       const shouldClear = active && hasQueued && !hasLowerClearance;
       setCrabClearanceAttr(ch, 'data-ag-cs-queued', shouldClear);
       if (shouldClear) hasLowerClearance = true;
+    }
+
+    // 0b-home. Home notification card (M4) rendered as sibling before agent-input-box
+    const notifCard = inputBox.parentElement?.querySelector?.('[data-testid="input-box-notification-card"]');
+    if (notifCard) {
+      const shouldClearNotif = active && !hasLowerClearance;
+      setCrabClearanceAttr(notifCard, 'data-ag-cs-queued', shouldClearNotif);
+      if (shouldClearNotif) hasLowerClearance = true;
     }
 
     // 0c. Takeover Q&A / Permission Card & Side-Question Panel rendered above agent-input-box
@@ -6925,13 +7492,13 @@
       // 2. Effort level accent badge inside [data-testid="model-selector-trigger"]
       const modelBtn = card.querySelector('[data-testid="model-selector-trigger"]');
       if (modelBtn) {
-        const spans = modelBtn.querySelectorAll('span');
-        const sub = spans.length >= 2 ? spans[spans.length - 1] : null;
-        if (sub && sub.childElementCount === 0) {
-          let level = effortCore.normalizeEffortBadgeText(sub.textContent);
+        const { span: sub, level: leafLevel } = findEffortSpanInModelBtn(modelBtn);
+        if (sub) {
+          let level = leafLevel;
           if (!level) {
+            const dl = modelBtn.getAttribute('data-model-label') || '';
             const aria = modelBtn.getAttribute('aria-label') || '';
-            level = effortCore.parseModelLabelEffort(aria).effort || '';
+            level = effortCore.parseModelLabelEffort(dl || aria).effort || '';
           }
           if (level) {
             if (sub.getAttribute('data-ag-cs-effort') !== level) sub.setAttribute('data-ag-cs-effort', level);
@@ -7262,9 +7829,9 @@
     const ui = uiText(lang);
     const targetTitles = ['Appearance', '外观', '外觀', '外観'];
     let panel = null;
-    for (const h2 of document.querySelectorAll('[role="dialog"] h2')) {
+    for (const h2 of document.querySelectorAll('[role="dialog"] h2, [data-base-ui-portal] h2, [data-testid="settings-sidebar"] ~ div h2')) {
       if (targetTitles.includes((h2.textContent || '').trim())) {
-        panel = h2.closest('div.p-6') || h2.parentElement?.parentElement;
+        panel = h2.closest('div.p-6') || h2.closest('div.p-4') || h2.parentElement?.parentElement;
         if (panel) break;
       }
     }
@@ -7274,6 +7841,13 @@
       root.querySelectorAll('[data-ag-cs-cond]').forEach((row) => {
         const req = row.getAttribute('data-ag-cs-cond');
         if (req && req !== curStyle) row.setAttribute('data-ag-cs-dim', '1');
+        else row.removeAttribute('data-ag-cs-dim');
+      });
+      root.querySelectorAll('[data-ag-cs-cond-key]').forEach((row) => {
+        const k = row.getAttribute('data-ag-cs-cond-key');
+        const expected = row.getAttribute('data-ag-cs-cond-val');
+        const curVal = k === 'language' ? lang : cfg[k];
+        if (k && expected !== null && JSON.stringify(curVal) !== expected) row.setAttribute('data-ag-cs-dim', '1');
         else row.removeAttribute('data-ag-cs-dim');
       });
     };
@@ -7368,6 +7942,30 @@
           [false, ui.offLabel || 'Off'],
         ],
       },
+      sidebarCompact: {
+        key: 'sidebarCompact',
+        subRow: true,
+        condKey: 'sidebarRestyle',
+        condVal: true,
+        title: ui.setSidebarCompactTitle || 'Compact Sidebar',
+        desc: ui.setSidebarCompactDesc || 'Tighter sidebar row height for more sessions on screen.',
+        opts: [
+          [true, ui.onLabel || 'On'],
+          [false, ui.offLabel || 'Off'],
+        ],
+      },
+      sidebarFoldEmpty: {
+        key: 'sidebarFoldEmpty',
+        subRow: true,
+        condKey: 'sidebarRestyle',
+        condVal: true,
+        title: ui.setSidebarFoldEmptyTitle || 'Collapse Empty Projects',
+        desc: ui.setSidebarFoldEmptyDesc || 'Hide "No conversations yet" placeholders by default; click a project to peek or start a chat.',
+        opts: [
+          [true, ui.onLabel || 'On'],
+          [false, ui.offLabel || 'Off'],
+        ],
+      },
       composerRestyle: {
         key: 'composerRestyle',
         title: ui.setComposerTitle || 'Composer Restyle',
@@ -7434,6 +8032,15 @@
         key: 'homeRipple',
         title: ui.setRippleTitle || 'Home Matrix Ripple',
         desc: ui.setRippleDesc || 'Interactive character matrix ripple field on home view.',
+        opts: [
+          [true, ui.onLabel || 'On'],
+          [false, ui.offLabel || 'Off'],
+        ],
+      },
+      fileContextMenu: {
+        key: 'fileContextMenu',
+        title: ui.setFileMenuTitle || 'File Context Menu',
+        desc: ui.setFileMenuDesc || 'Show quick context menu on generated file links (Reveal in Explorer, open HTML in browser).',
         opts: [
           [true, ui.onLabel || 'On'],
           [false, ui.offLabel || 'Off'],
@@ -7517,12 +8124,12 @@
       {
         id: 'appearance',
         title: ui.grpAppearance || 'Appearance & Layout',
-        keys: ['language', 'homeLayout', 'palette', 'logoInk', 'sidebarRestyle', 'composerRestyle'],
+        keys: ['language', 'homeLayout', 'palette', 'logoInk', 'sidebarRestyle', 'sidebarCompact', 'sidebarFoldEmpty', 'composerRestyle'],
       },
       {
         id: 'interaction',
         title: ui.grpInteraction || 'Slider, Caret & Mascot',
-        keys: ['effortSliderStyle', 'effortAccent', 'performanceBackdrop', 'smoothCaret', 'mascot', 'homeRipple'],
+        keys: ['effortSliderStyle', 'effortAccent', 'performanceBackdrop', 'smoothCaret', 'mascot', 'homeRipple', 'fileContextMenu'],
       },
       {
         id: 'telemetry',
@@ -7546,6 +8153,12 @@
         row.setAttribute('data-ag-cs-cond', r.condStyle);
         const curStyle = effortCore.normalizeEffortStyle(cfg.effortSliderStyle);
         if (curStyle !== r.condStyle) row.setAttribute('data-ag-cs-dim', '1');
+      }
+      if (r.condKey) {
+        row.setAttribute('data-ag-cs-cond-key', r.condKey);
+        row.setAttribute('data-ag-cs-cond-val', JSON.stringify(r.condVal));
+        const curVal = r.condKey === 'language' ? lang : cfg[r.condKey];
+        if (curVal !== r.condVal) row.setAttribute('data-ag-cs-dim', '1');
       }
       const inner = mkEl('div', 'py-2 px-3 w-full bg-transparent flex justify-between gap-4 items-center');
       const textCol = mkEl('div', 'flex-1 flex flex-col gap-0.5');
@@ -7709,12 +8322,30 @@
     if (!el || !el.closest) return false;
     return Boolean(
       el.closest(
-        '.ag-cs-home-panel-seat, .ag-cs-ripple-host, .ag-cs-crab, .ag-cs-neko-menu, .ag-cs-inline-stats, .ag-cs-context-ring, .ag-cs-quota-ring, .ag-cs-ctx-popover, .ag-cs-effort-popover, .ag-cs-perf-backdrop, .ag-cs-smooth-caret, .ag-cs-turn-bar, .ag-cs-hud-top-bar, .ag-cs-hud-bottom-bar, .ag-cs-hud-footer-chip, #' +
+        '.ag-cs-home-panel-seat, .ag-cs-ripple-host, .ag-cs-crab, .ag-cs-neko-menu, .ag-cs-file-menu, .ag-cs-action-toast, .ag-cs-inline-stats, .ag-cs-context-ring, .ag-cs-quota-ring, .ag-cs-ctx-popover, .ag-cs-effort-popover, .ag-cs-perf-backdrop, .ag-cs-smooth-caret, .ag-cs-turn-bar, .ag-cs-hud-top-bar, .ag-cs-hud-bottom-bar, .ag-cs-hud-footer-chip, #' +
           SETTINGS_SEC_ID +
           ', #ag-claude-style-css'
       )
     );
   }
+
+  const sidebarPolishInst =
+    globalThis.__agCsFeatures?.sidebarPolish && typeof globalThis.__agCsFeatures.sidebarPolish.create === 'function'
+      ? globalThis.__agCsFeatures.sidebarPolish.create({
+          getCfg: () => cfg,
+          isDestroyed: () => destroyed,
+          scheduleSync,
+        })
+      : null;
+
+  const fileMenuInst =
+    globalThis.__agCsFeatures?.fileMenu && typeof globalThis.__agCsFeatures.fileMenu.create === 'function'
+      ? globalThis.__agCsFeatures.fileMenu.create({
+          getCfg: () => cfg,
+          getUi: () => uiText(getLang()),
+          isDestroyed: () => destroyed,
+        })
+      : null;
 
   function runSync() {
     if (destroyed) return;
@@ -7735,16 +8366,36 @@
     syncRipple();
     syncComposers();
     ensureSettingsSection();
+    try {
+      sidebarPolishInst?.sync?.();
+    } catch {}
   }
+
+  let lastSyncRunAt = 0;
+  const STREAM_SYNC_MIN_GAP_MS = 64;
 
   function scheduleSync() {
     if (destroyed || syncQueued) return;
+    const now = Date.now();
+    const burstWait = STREAM_SYNC_MIN_GAP_MS - (now - lastSyncRunAt);
+    if (burstWait > 16) {
+      syncQueued = true;
+      syncIsRaf = false;
+      syncTimer = setTimeout(() => {
+        syncTimer = null;
+        syncQueued = false;
+        lastSyncRunAt = Date.now();
+        runSync();
+      }, burstWait);
+      return;
+    }
     syncQueued = true;
     if (!document.hidden && typeof requestAnimationFrame === 'function') {
       syncIsRaf = true;
       syncTimer = requestAnimationFrame(() => {
         syncTimer = null;
         syncQueued = false;
+        lastSyncRunAt = Date.now();
         runSync();
       });
     } else {
@@ -7752,6 +8403,7 @@
       syncTimer = setTimeout(() => {
         syncTimer = null;
         syncQueued = false;
+        lastSyncRunAt = Date.now();
         runSync();
       }, 50);
     }
@@ -7823,6 +8475,9 @@
     if (crabState.menuEl && (!ev?.target?.closest || !ev.target.closest('.ag-cs-neko-menu'))) {
       closeNekoMenu();
     }
+    try {
+      if (sidebarPolishInst?.onClick?.(ev)) return;
+    } catch {}
     const effortBadge = findClickedEffortBadge(ev);
     if (effortBadge) {
       ev.stopPropagation();
@@ -7850,6 +8505,7 @@
   function onDocKeyDown(ev) {
     if (ev.key === 'Escape') {
       closeNekoMenu();
+      try { fileMenuInst?.onEscape?.(); } catch {}
       if (openPopover) closeContextPopover();
       if (openEffortPop) closeEffortPopover();
       return;
@@ -8006,6 +8662,8 @@
       return true;
     }
     const targetEl = m.target && typeof m.target.closest === 'function' ? m.target : m.target?.parentElement;
+    // PDF.js can add thousands of text spans that do not affect composer state.
+    if (targetEl?.closest?.('[data-testid="pdf-text-layer"], .textLayer')) return true;
     if (m.type === 'characterData') {
       if (!targetEl || typeof targetEl.closest !== 'function') return true;
       return !targetEl.closest('[data-testid="conversation-view"], [data-testid="agent-input-box"]');
@@ -8137,11 +8795,20 @@
 
     pollTimer = setInterval(() => {
       if (destroyed) return;
-      applyRootAttrs();
-      if (document.querySelector('.agy-home') && cfg.homeLayout === 'studio') {
-        refreshUsageRollup(false);
+      if (!document.hidden) {
+        applyRootAttrs();
+        if (document.querySelector('.agy-home') && cfg.homeLayout === 'studio') {
+          refreshUsageRollup(false);
+        }
       }
-      if (document.querySelector('[data-testid="conversation-view"], [data-testid="agent-input-box"]')) {
+      if (document.visibilityState !== 'hidden' && Date.now() - lastQuotaFetchAt > 30000) {
+        fetchQuotaData(false)
+          .then(() => {
+            if (!destroyed) syncNekoToDesktop(crabState.lastInfo, false);
+          })
+          .catch(() => {});
+      }
+      if (!document.hidden && document.querySelector('[data-testid="conversation-view"], [data-testid="agent-input-box"]')) {
         scheduleSync();
       } else if (cfg.desktopPet !== false && typeof window.__agCsNekoBinding === 'function') {
         syncNekoToDesktop(crabState.lastInfo, false);
@@ -8159,6 +8826,34 @@
   window.__agClaudeStyle = {
     version: VERSION,
     codeHash: CODE_HASH,
+    setAccountsSnapshot(snapshot) {
+      if (snapshot && typeof snapshot === 'object') {
+        const prevActive = String(accountsSnapshot?.activeEmail || '').trim().toLowerCase();
+        const nextActive = String(snapshot.activeEmail || '').trim().toLowerCase();
+        accountsSnapshot = snapshot;
+        if (nextActive && prevActive && nextActive !== prevActive) {
+          cachedQuotaData = null;
+          lastQuotaFetchAt = 0;
+          fetchQuotaData(true)
+            .then(() => {
+              if (!destroyed) syncNekoToDesktop(crabState.lastInfo, true);
+            })
+            .catch(() => {});
+        }
+        // 若底部趴着宠物的右键菜单正在打开状态，立即原地刷新账号卡片额度，保证与桌面宠物 100% 同步
+        if (!destroyed && crabState.menuEl && crabState.menuEl.isConnected && crabState.menuPos) {
+          openNekoContextMenu(crabState.menuPos.x, crabState.menuPos.y, true);
+        }
+      }
+    },
+    refreshQuotaNow() {
+      if (destroyed) return;
+      fetchQuotaData(true)
+        .then(() => {
+          if (!destroyed) syncNekoToDesktop(crabState.lastInfo, true);
+        })
+        .catch(() => {});
+    },
     refreshConfig(next) {
       if (next && typeof next === 'object') {
         runtimeInitConfig = { ...runtimeInitConfig, ...next };
@@ -8252,7 +8947,7 @@
         // 3. TanStack Router SPA navigation via React Fiber context (only after app shell & sidebar are truly ready)
         const readyAnchors = Array.from(
           document.querySelectorAll(
-            '[data-testid="conversation-view"], [data-testid="agent-input-box"], [data-testid="conversation-row-sidebar"], [data-testid="home-greeting"]'
+            '[data-testid="conversation-view"], [data-testid="agent-input-box"], [data-testid="conversation-row-sidebar"], [data-testid^="sidebar-agent-row-"], [data-testid="sidebar-navigation-items"], [data-testid="home-greeting"]'
           )
         );
         if (readyAnchors.length === 0) {
@@ -8261,7 +8956,11 @@
         if (!allowRouterFallback) {
           return { matched: false, pending: 'waiting-sidebar' };
         }
-        if (links.length === 0 && rows.length === 0 && !document.querySelector('[data-testid="agent-input-box"], [data-testid="conversation-view"]')) {
+        if (
+          links.length === 0 &&
+          rows.length === 0 &&
+          !document.querySelector('[data-testid="agent-input-box"], [data-testid="conversation-view"], [data-testid="conversation-list-sidebar"]')
+        ) {
           return { matched: false, pending: 'waiting-sidebar' };
         }
         if (cleanCid && cleanCid.length >= 16 && /^[a-zA-Z0-9_-]+$/.test(cleanCid)) {
@@ -8320,6 +9019,8 @@
         unmountPanelSeat,
         unmountCrab,
         restoreGreetings,
+        () => sidebarPolishInst?.destroy?.(),
+        () => fileMenuInst?.destroy?.(),
         () => domTranslator && typeof domTranslator.destroy === 'function' && domTranslator.destroy(),
       ]) {
         try {
@@ -8355,6 +9056,7 @@
           'data-ag-cs-logo-ink',
           'data-ag-cs-sidebar',
           'data-ag-cs-sidebar-compact',
+          'data-ag-cs-sidebar-fold-empty',
           'data-ag-cs-hud-compact',
           'data-ag-cs-effort-accent',
           'data-ag-cs-perf-backdrop',
