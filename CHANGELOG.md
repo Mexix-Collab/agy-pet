@@ -2,6 +2,22 @@
 
 All notable changes to **AGY Pet (`agy-pet`)** (derived from `0DNANCY/agy-claude-style`) are documented in this file.
 
+## [v2.2.0] - 2026-12-09
+
+### ⚡ Antigravity 2.39.0 兼容与启动卡死彻底根除
+- **修复配额同步微任务死循环（`ui-runtime.js`）**：解决在 Antigravity `2.39.0` 中因 `retrieveUserQuotaSummary` 尚未挂载导致 `fetchQuotaData` 异步 IIFE 同步执行完 `finally` 再覆盖 `quotaFetchPromise`、进而引发 25 秒后主线程每 2ms 无限微任务递归与界面完全卡死的问题；为 `syncNekoToDesktop` 与轮询回调全面增加 `{ skipQuotaFetch: true }` 与 5 秒节流保护。
+- **修复历史轨迹 RPC 拥堵**：优化 `refreshUsageRollup` 为按时间倒序、并发度 `2` 与批间休眠，并收敛高频率状态轮询与错误冷却，消除重启冷启动大量历史摘要引发的解码拥塞。
+- **2.39.0 挂起恢复与穿透守护（`CdpClient.cs` / `Program.cs` / `DesktopNeko.cs`）**：修复无黑窗恢复、代理参数同步及 `WebView2` 顶层透明窗穿透防护与状态判定边界。
+
+### 🛡️ AI 输出翻译保护与 DOM/CSS 热路径性能移植
+- **保护 AI 输出、思考块与代码 Diff（`i18n-core.js`）**：补齐 `.cursor-edit`、`[data-markdown-root]`、`.code-line`、`[data-diff-type]`、审阅评论及引用按钮等内容保护容器，同时维持嵌套操作按钮与流式 UI 控件准确翻译。
+- **热路径加速（`i18n-core.js` / `style.css`）**：合并 `fencedSel` 扫描、预编译规则、叶子节点 `firstElementChild` 快路径与 `MutationObserver` 批内去重；清理 `style.css` 中残留的全局深层 `:has(~ *)` 避让选择器，大幅减少长对话流式渲染的重排重算。
+
+### 🔐 账号保险箱增强与组件升级
+- **双池配额、OAuth 自动发现与断点续聊（`account-vault.js` / `AccountVaultHelper.cs`）**：增强 Gemini / Claude&GPT 双池解析、OAuth Client 自动发现、中断对话跟踪与 `DesktopNeko` 错误态保护。
+- **内置加速插件升级**：同步升级内置 **`agy-fast` 至 `v0.3.5`**（增强 `batch_search` `symbol`/`related`/`enclosing`、大纲 `skeleton` 模式、`run_checks` `failFast` 及 `--cli` Windows 转义支持）。
+- **测试覆盖**：全平台自动化测试扩充至 **128** 项（含配额防死锁实时沙箱回归测试与 AI 翻译保护回归测试）。
+
 ## [v2.1.0] - 2026-12-04
 
 ### 🔐 多账号保险箱与自动切号体系

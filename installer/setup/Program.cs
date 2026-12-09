@@ -85,7 +85,7 @@ namespace AgyClaudeStyle.Installer
             {
                 using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("AGY_PAYLOAD.zip"))
                 {
-                    if (resStream == null) return "2.1.0";
+                    if (resStream == null) return "2.2.0";
                     using (ZipArchive archive = new ZipArchive(resStream, ZipArchiveMode.Read))
                     {
                         ZipArchiveEntry entry = archive.GetEntry("manifest.json");
@@ -105,7 +105,7 @@ namespace AgyClaudeStyle.Installer
                 }
             }
             catch { }
-            return "2.1.0";
+            return "2.2.0";
         }
 
         public static bool HasWatcherInstalled(string dir)
@@ -728,7 +728,7 @@ namespace AgyClaudeStyle.Installer
                 if (key == null) return;
                 string exePath = Path.Combine(installDir, SelfInstalledExeName);
                 key.SetValue("DisplayName", "AGY Pet (Antigravity 桌面宠物与界面增强)", RegistryValueKind.String);
-                key.SetValue("DisplayVersion", version ?? "2.1.0", RegistryValueKind.String);
+                key.SetValue("DisplayVersion", version ?? "2.2.0", RegistryValueKind.String);
                 key.SetValue("Publisher", "AGY Pet", RegistryValueKind.String);
                 key.SetValue("InstallLocation", installDir, RegistryValueKind.String);
                 key.SetValue("DisplayIcon", exePath + ",0", RegistryValueKind.String);

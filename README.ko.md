@@ -83,7 +83,7 @@ Antigravity 내장 **Chrome DevTools Protocol(CDP)** 기반 무손실 동적 주
 ## 🚀 빠른 시작
 
 > [!TIP]
-> 본 Git 저장소는 순수 소스 코드만 포함(약 8.6 MB)합니다. 114종 WebM 애니메이션이 모두 내장되고 **Node.js가 필요 없는** Windows 설치 파일 `AGY-Pet-v2.1.0-Windows-x64.exe`는 **[Releases](https://github.com/Mexix-Collab/agy-pet/releases)**에서 바로 다운로드하세요.
+> 본 Git 저장소는 순수 소스 코드만 포함(약 8.6 MB)합니다. 투명 애니메이션이 내장되고 **Node.js가 필요 없는** Windows 설치 파일 `AGY-Pet-v2.2.0-Windows-x64.exe`는 **[Releases](https://github.com/Mexix-Collab/agy-pet/releases)**에서 바로 다운로드하세요.
 
 ```bash
 # macOS / Linux (Node.js >= 22)
