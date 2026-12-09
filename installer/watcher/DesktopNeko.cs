@@ -703,8 +703,7 @@ namespace AgyClaudeStyle.Watcher
 
                 try { AllowSetForegroundWindow(ASFW_ANY); } catch { }
                 bool agyRunning = CdpHelper.GetAntigravityProcessIds().Count > 0;
-                bool hasCdp = CdpHelper.ReadPort(null).HasValue;
-                bool launched = (agyRunning && hasCdp)
+                bool launched = agyRunning
                     ? CdpHelper.WakeExistingAntigravityWindow(null)
                     : CdpHelper.LaunchAntigravityWithCdp(null, 0);
                 if (!launched) return;
@@ -761,6 +760,18 @@ namespace AgyClaudeStyle.Watcher
     internal interface ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler
     {
         [PreserveSig] int Invoke(int result, ICoreWebView2CompositionController webView);
+    }
+
+    [ComImport, Guid("8155a9a4-1474-4a86-8cae-151b0fa6b8ca"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface ICoreWebView2ProcessFailedEventArgs
+    {
+        [PreserveSig] int get_ProcessFailedKind(out int processFailedKind);
+    }
+
+    [ComImport, Guid("79e0aea4-990b-42d9-aa1d-0fcc2e5bc7f1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface ICoreWebView2ProcessFailedEventHandler
+    {
+        [PreserveSig] int Invoke(ICoreWebView2 sender, ICoreWebView2ProcessFailedEventArgs args);
     }
 
     [ComImport, Guid("57213f19-00e6-49fa-8e07-898ea01ecbd2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -863,7 +874,7 @@ namespace AgyClaudeStyle.Watcher
         [PreserveSig] int remove_ScriptDialogOpening(long token);
         [PreserveSig] int add_PermissionRequested(IntPtr h, out long token);
         [PreserveSig] int remove_PermissionRequested(long token);
-        [PreserveSig] int add_ProcessFailed(IntPtr h, out long token);
+        [PreserveSig] int add_ProcessFailed(ICoreWebView2ProcessFailedEventHandler h, out long token);
         [PreserveSig] int remove_ProcessFailed(long token);
         [PreserveSig] int AddScriptToExecuteOnDocumentCreated([MarshalAs(UnmanagedType.LPWStr)] string js, IntPtr handler);
         [PreserveSig] int RemoveScriptToExecuteOnDocumentCreated([MarshalAs(UnmanagedType.LPWStr)] string id);
@@ -905,6 +916,23 @@ namespace AgyClaudeStyle.Watcher
                 }
             }
             catch { }
+            return 0;
+        }
+    }
+
+    internal sealed class Wv2ProcessFailedHandler : ICoreWebView2ProcessFailedEventHandler
+    {
+        private readonly Action<int> _cb;
+        public Wv2ProcessFailedHandler(Action<int> cb) { _cb = cb; }
+        public int Invoke(ICoreWebView2 sender, ICoreWebView2ProcessFailedEventArgs args)
+        {
+            int kind = -1;
+            try
+            {
+                if (args != null) args.get_ProcessFailedKind(out kind);
+            }
+            catch { }
+            try { _cb(kind); } catch { }
             return 0;
         }
     }
@@ -1702,6 +1730,10 @@ namespace AgyClaudeStyle.Watcher
         private ICoreWebView2Controller2 _ctrl2;
         private ICoreWebView2 _webview;
         private bool _webReady = false;
+        private volatile bool _webviewFatalFailed = false;
+        private double _lastProcessFailedMs = 0;
+        private int _processFailedBurst = 0;
+        public bool IsWebViewHealthy { get { return !_webviewFatalFailed; } }
         private readonly List<string> _pendingScripts = new List<string>();
         private readonly List<PetHitRect> _hitRects = new List<PetHitRect>();
         private readonly object _hitLock = new object();
@@ -2371,6 +2403,8 @@ namespace AgyClaudeStyle.Watcher
                                         _webview = wv;
                                         long msgToken;
                                         _webview.add_WebMessageReceived(new Wv2MsgHandler(OnWebMessage), out msgToken);
+                                        long procFailToken;
+                                        _webview.add_ProcessFailed(new Wv2ProcessFailedHandler(OnWebViewProcessFailed), out procFailToken);
                                         string navUrl = "http://127.0.0.1:" + _server.Port + "/";
                                         WritePetLog("WebView2 CompCtrl ready, navigating " + navUrl);
                                         _webview.Navigate(navUrl);
@@ -2384,6 +2418,47 @@ namespace AgyClaudeStyle.Watcher
                     }));
             }
             catch { }
+        }
+
+        private void OnWebViewProcessFailed(int kind)
+        {
+            if (IsDisposed) return;
+            double now = NowMs();
+            if (_lastProcessFailedMs > 0 && (now - _lastProcessFailedMs) <= 30000.0)
+            {
+                _processFailedBurst++;
+            }
+            else
+            {
+                _processFailedBurst = 1;
+            }
+            _lastProcessFailedMs = now;
+            WritePetLog(string.Format("WebView2ProcessFailed kind={0} burst={1}", kind, _processFailedBurst));
+
+            // kind == 0: BrowserProcessExited (cannot recover in-place; let Program.cs restart DesktopNekoHost)
+            if (kind == 0 || _processFailedBurst >= 3)
+            {
+                _webviewFatalFailed = true;
+                return;
+            }
+
+            try
+            {
+                _webReady = false;
+                if (_webview != null)
+                {
+                    _webview.Reload();
+                    ScheduleWebViewGhostGuardBurst();
+                }
+                else
+                {
+                    _webviewFatalFailed = true;
+                }
+            }
+            catch
+            {
+                _webviewFatalFailed = true;
+            }
         }
 
         private void ScheduleWebViewGhostGuardBurst()
@@ -4709,6 +4784,14 @@ namespace AgyClaudeStyle.Watcher
                     if (OnAccountAction != null) OnAccountAction("togglePriorityReturn", "");
                 };
                 _accountsRootMenuItem.DropDownItems.Add(prioRetItem);
+
+                ToolStripMenuItem autoResItem = new ToolStripMenuItem("🚀 切号后自动继续恢复报错/中断对话");
+                autoResItem.Checked = st.AutoResumeEnabled;
+                autoResItem.Click += (s, e) =>
+                {
+                    if (OnAccountAction != null) OnAccountAction("toggleAutoResume", "");
+                };
+                _accountsRootMenuItem.DropDownItems.Add(autoResItem);
             }
             catch { }
         }
@@ -4990,7 +5073,7 @@ namespace AgyClaudeStyle.Watcher
 
         public bool IsPetUiAlive
         {
-            get { return !_disposed && _uiThread != null && _uiThread.IsAlive && _form != null && !_form.IsDisposed; }
+            get { return !_disposed && _uiThread != null && _uiThread.IsAlive && _form != null && !_form.IsDisposed && _form.IsWebViewHealthy; }
         }
 
         public bool HasRunningTask
@@ -5222,6 +5305,30 @@ namespace AgyClaudeStyle.Watcher
                 }
             }
             DispatchMergedTelemetry();
+        }
+
+        public List<NekoTaskItem> GetResumableTaskSnapshots()
+        {
+            List<NekoTaskItem> res = new List<NekoTaskItem>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+            lock (_syncLock)
+            {
+                foreach (List<NekoTaskItem> list in _sourceTasks.Values)
+                {
+                    if (list == null) continue;
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        NekoTaskItem t = list[i];
+                        if (t == null || string.IsNullOrEmpty(t.Id) || seen.Contains(t.Id)) continue;
+                        if (t.Running || string.Equals(t.DoneState, "error", StringComparison.Ordinal))
+                        {
+                            seen.Add(t.Id);
+                            res.Add(t);
+                        }
+                    }
+                }
+            }
+            return res;
         }
 
         private static string ReadTailText(string filePath, int maxBytes)
@@ -5498,7 +5605,10 @@ namespace AgyClaudeStyle.Watcher
                     string userPromptTitle = "";
                     string lastType = "";
                     string lastStatus = "";
+                    bool lastHasErrorObj = false;
                     bool lastHasTools = false;
+                    bool lastIsAskQuestion = false;
+                    string askQuestionPreview = "";
                     string lastToolLabel = "";
                     bool hasRunningToolStep = false;
                     HashSet<string> pendingBgTaskIds = new HashSet<string>(StringComparer.Ordinal);
@@ -5665,6 +5775,7 @@ namespace AgyClaudeStyle.Watcher
                         turnSteps++;
                         lastType = tp;
                         lastStatus = st;
+                        lastHasErrorObj = obj.ContainsKey("error") && obj["error"] != null && !string.IsNullOrEmpty(Convert.ToString(obj["error"]).Trim());
                         List<object> tc = obj.ContainsKey("tool_calls") ? obj["tool_calls"] as List<object> : null;
                         lastHasTools = tc != null && tc.Count > 0;
                         if (lastHasTools)
@@ -5716,6 +5827,26 @@ namespace AgyClaudeStyle.Watcher
                                         : "";
                                     pendingScheduleConds.Enqueue(cond);
                                 }
+                                if (string.Equals(tName, "ask_question", StringComparison.Ordinal) || string.Equals(tName, "default_api:ask_question", StringComparison.Ordinal))
+                                {
+                                    lastIsAskQuestion = true;
+                                    if (argsDict != null && argsDict.ContainsKey("questions") && argsDict["questions"] is List<object>)
+                                    {
+                                        List<object> ql = (List<object>)argsDict["questions"];
+                                        if (ql.Count > 0 && ql[0] is Dictionary<string, object>)
+                                        {
+                                            Dictionary<string, object> q0 = (Dictionary<string, object>)ql[0];
+                                            if (q0.ContainsKey("question") && q0["question"] != null)
+                                            {
+                                                askQuestionPreview = Convert.ToString(q0["question"]).Replace("\r", " ").Replace("\n", " ").Trim();
+                                            }
+                                        }
+                                    }
+                                    lastToolLabel = "等待你回答问题";
+                                    detailLines.Add("❓ " + (!string.IsNullOrEmpty(askQuestionPreview) ? askQuestionPreview : "AI向你提问，等你回答"));
+                                    continue;
+                                }
+                                lastIsAskQuestion = false;
                                 string summary = "";
                                 if (argsDict != null && argsDict.ContainsKey("toolSummary"))
                                 {
@@ -5727,8 +5858,14 @@ namespace AgyClaudeStyle.Watcher
                         }
                         else if (string.Equals(tp, "PLANNER_RESPONSE", StringComparison.Ordinal))
                         {
+                            lastIsAskQuestion = false;
                             lastToolLabel = "思考与生成回复";
                             detailLines.Add("✓ 思考与生成回复");
+                        }
+                        else if (!string.Equals(tp, "USER_INPUT", StringComparison.Ordinal) && !string.Equals(tp, "SYSTEM_MESSAGE", StringComparison.Ordinal))
+                        {
+                            // A non-planner tool response arrived after ask_question -> question has been answered
+                            lastIsAskQuestion = false;
                         }
                     }
 
@@ -5787,20 +5924,39 @@ namespace AgyClaudeStyle.Watcher
                     bool isFinalDone = string.Equals(lastType, "PLANNER_RESPONSE", StringComparison.Ordinal)
                         && string.Equals(lastStatus, "DONE", StringComparison.Ordinal)
                         && !lastHasTools
+                        && !lastHasErrorObj
                         && !hasPendingBgTasks;
-                    bool isError = string.Equals(lastStatus, "ERROR", StringComparison.Ordinal);
+                    bool isError = string.Equals(lastStatus, "ERROR", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(lastStatus, "INVALID", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(lastStatus, "FAILED", StringComparison.OrdinalIgnoreCase)
+                        || lastHasErrorObj;
+                    bool isCanceled = string.Equals(lastStatus, "CANCELED", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(lastStatus, "CANCELLED", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(lastStatus, "INTERRUPTED", StringComparison.OrdinalIgnoreCase);
 
-                    double runTimeoutSec = hasPendingBgTasks ? 1800 : 180;
-                    bool running = !isFinalDone && !isError && agyAlive && ageSec <= runTimeoutSec;
+                    // Transcript files do not record API quota/network errors when a step fails before PLANNER_RESPONSE.
+                    // Without an explicit RUNNING/PENDING/GENERATING step or pending background task, cap transcript-only
+                    // running inference to a short 25s grace window so stalled/errored chats never look "still running" for minutes.
+                    bool lastStepExplicitlyActive = string.Equals(lastStatus, "RUNNING", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(lastStatus, "PENDING", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(lastStatus, "GENERATING", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(lastStatus, "QUEUED", StringComparison.OrdinalIgnoreCase);
+                    double runTimeoutSec = (hasPendingBgTasks || lastIsAskQuestion) ? 1800 : (lastStepExplicitlyActive ? 180 : 25);
+                    bool running = !isFinalDone && !isError && !isCanceled && agyAlive && ageSec <= runTimeoutSec;
                     if (running)
                     {
                         lock (_syncLock) { _bgSeenRunningIds.Add(cid); }
                     }
                     else
                     {
+                        if (!isFinalDone && !isError && !isCanceled && !hasPendingBgTasks && ageSec > runTimeoutSec)
+                        {
+                            // Stale incomplete transcript without CDP confirmation: don't fabricate a fake done/running card
+                            continue;
+                        }
                         bool seenBefore;
                         lock (_syncLock) { seenBefore = _bgSeenRunningIds.Contains(cid); }
-                        if (!seenBefore && ageSec > 75) continue;
+                        if (!seenBefore && !isError && ageSec > 75) continue;
                         if (ageSec > 150) continue;
                     }
 
@@ -5830,27 +5986,35 @@ namespace AgyClaudeStyle.Watcher
 
                     if (running)
                     {
-                        bool isThinkingNow = !hasPendingBgTasks && (string.Equals(lastType, "USER_INPUT", StringComparison.Ordinal) || string.Equals(lastType, "GENERIC", StringComparison.Ordinal));
-                        item.WorkState = isThinkingNow ? "thinking" : "working";
-                        if (!string.IsNullOrEmpty(stageLabel))
+                        if (lastIsAskQuestion)
                         {
-                            item.StatusText = string.Format("{0} {1} ({2}s)", isThinkingNow ? "✦" : "⚡", stageLabel, elapsedSec);
+                            item.WorkState = "waiting";
+                            item.StatusText = string.Format("❓ AI向你提问，等你回答 ({0}s)", elapsedSec);
                         }
                         else
                         {
-                            string runLabel = hasPendingBgTasks && (string.IsNullOrEmpty(lastToolLabel) || lastToolLabel == "思考与生成回复")
-                                ? "后台挂起运行中"
-                                : (!string.IsNullOrEmpty(lastToolLabel) ? lastToolLabel : "后台执行中");
-                            item.StatusText = isThinkingNow
-                                ? string.Format("✦ 思考中 · {0}步 ({1}s)", item.Steps, elapsedSec)
-                                : string.Format("⚡ {0} · {1}步 ({2}s)", runLabel, item.Steps, elapsedSec);
+                            bool isThinkingNow = !hasPendingBgTasks && (string.Equals(lastType, "USER_INPUT", StringComparison.Ordinal) || string.Equals(lastType, "GENERIC", StringComparison.Ordinal));
+                            item.WorkState = isThinkingNow ? "thinking" : "working";
+                            if (!string.IsNullOrEmpty(stageLabel))
+                            {
+                                item.StatusText = string.Format("{0} {1} ({2}s)", isThinkingNow ? "✦" : "⚡", stageLabel, elapsedSec);
+                            }
+                            else
+                            {
+                                string runLabel = hasPendingBgTasks && (string.IsNullOrEmpty(lastToolLabel) || lastToolLabel == "思考与生成回复")
+                                    ? "后台挂起运行中"
+                                    : (!string.IsNullOrEmpty(lastToolLabel) ? lastToolLabel : "后台执行中");
+                                item.StatusText = isThinkingNow
+                                    ? string.Format("✦ 思考中 · {0}步 ({1}s)", item.Steps, elapsedSec)
+                                    : string.Format("⚡ {0} · {1}步 ({2}s)", runLabel, item.Steps, elapsedSec);
+                            }
                         }
                     }
-                    else if (isError)
+                    else if (isError || isCanceled)
                     {
                         item.WorkState = "error";
                         item.DoneState = "error";
-                        item.StatusText = "! 任务遇到异常";
+                        item.StatusText = isCanceled ? "! 任务已停止/中断" : "! 任务遇到异常";
                     }
                     else
                     {
@@ -6169,6 +6333,10 @@ namespace AgyClaudeStyle.Watcher
 
         private static NekoTaskItem EnrichWithStage(NekoTaskItem existing, string stageLabel, List<string> stageDetails, int fallbackElapsedSec)
         {
+            if (string.Equals(existing.WorkState, "waiting", StringComparison.Ordinal))
+            {
+                return existing;
+            }
             NekoTaskItem enriched = new NekoTaskItem();
             enriched.Id = existing.Id;
             enriched.ShortTitle = existing.ShortTitle;
@@ -6247,7 +6415,7 @@ namespace AgyClaudeStyle.Watcher
                         {
                             byId[item.Id] = item;
                         }
-                        else if (existing.Running && item.HasStage && !string.IsNullOrEmpty(item.StageLabel))
+                        else if (existing.Running && !string.Equals(existing.WorkState, "waiting", StringComparison.Ordinal) && item.HasStage && !string.IsNullOrEmpty(item.StageLabel))
                         {
                             NekoTaskItem enriched = EnrichWithStage(existing, item.StageLabel, item.DetailLines, item.ElapsedSec);
                             enriched.AgentMode = MergeAgentMode(existing.AgentMode, item.AgentMode);
@@ -6262,7 +6430,7 @@ namespace AgyClaudeStyle.Watcher
                             existing.SubagentRunning = Math.Max(existing.SubagentRunning, item.SubagentRunning);
                             existing.SubagentTotal = Math.Max(existing.SubagentTotal, item.SubagentTotal);
                             if (item.ChildLines != null && item.ChildLines.Count > 0) existing.ChildLines = new List<string>(item.ChildLines);
-                            if (item.Running && !existing.Running && item.SubagentRunning > 0)
+                            if (item.Running && !existing.Running && !string.Equals(existing.DoneState, "error", StringComparison.Ordinal) && item.SubagentRunning > 0)
                             {
                                 existing.Running = true;
                                 existing.WorkState = "working";
@@ -6279,7 +6447,7 @@ namespace AgyClaudeStyle.Watcher
                 {
                     NekoTaskItem cur = byId[liveKeys[i]];
                     if (cur == null) continue;
-                    if (cur.Running && !cur.HasStage)
+                    if (cur.Running && !cur.HasStage && !string.Equals(cur.WorkState, "waiting", StringComparison.Ordinal))
                     {
                         KnownStageInfo ks;
                         if (_knownStages.TryGetValue(cur.Id, out ks) && ks != null && !string.IsNullOrEmpty(ks.StageLabel) && (nowStageUtc - ks.UpdatedUtc).TotalSeconds <= 1800)
@@ -6298,7 +6466,7 @@ namespace AgyClaudeStyle.Watcher
                         {
                             cur.ChildLines = new List<string>(pMeta.ChildLines);
                         }
-                        if (pMeta.RunningCount > 0 && !cur.Running)
+                        if (pMeta.RunningCount > 0 && !cur.Running && !string.Equals(cur.DoneState, "error", StringComparison.Ordinal))
                         {
                             cur.Running = true;
                             cur.WorkState = "working";
@@ -6308,11 +6476,11 @@ namespace AgyClaudeStyle.Watcher
                 }
 
                 List<NekoTaskItem> all = new List<NekoTaskItem>(byId.Values);
-                // Sort: running tasks first, then error, then done
+                // Sort: waiting-for-user tasks first, then other running tasks, then error, then done
                 all.Sort((a, b) =>
                 {
-                    int pa = a.Running ? 0 : (a.DoneState == "error" ? 1 : 2);
-                    int pb = b.Running ? 0 : (b.DoneState == "error" ? 1 : 2);
+                    int pa = a.Running ? (string.Equals(a.WorkState, "waiting", StringComparison.Ordinal) ? 0 : 1) : (a.DoneState == "error" ? 2 : 3);
+                    int pb = b.Running ? (string.Equals(b.WorkState, "waiting", StringComparison.Ordinal) ? 0 : 1) : (b.DoneState == "error" ? 2 : 3);
                     if (pa != pb) return pa.CompareTo(pb);
                     return string.Compare(a.Id, b.Id, StringComparison.Ordinal);
                 });

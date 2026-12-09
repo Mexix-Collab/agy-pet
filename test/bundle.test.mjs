@@ -5040,7 +5040,7 @@ test('sidebar-polish: tags tree hierarchy, folds empty projects on demand, and c
   assert.equal(g2EmptyRow.hasAttribute('data-ag-cs-sb-folded'), false);
 });
 
-test('desktop pet v0.4.10 upgrades: ThrowTilt, CollisionAnim, multi-DPI clamp, hidden chatter pause, and agy-fast 0.3.4', () => {
+test('desktop pet v0.4.10 upgrades: ThrowTilt, CollisionAnim, multi-DPI clamp, hidden chatter pause, and agy-fast 0.3.5', () => {
   const nekoSrc = fs.readFileSync(path.resolve('installer', 'watcher', 'DesktopNeko.cs'), 'utf8');
   assert.match(nekoSrc, /public\s+bool\s+ThrowTilt\s*=\s*true\s*;/);
   assert.match(nekoSrc, /public\s+bool\s+CollisionAnim\s*=\s*true\s*;/);
@@ -5056,7 +5056,9 @@ test('desktop pet v0.4.10 upgrades: ThrowTilt, CollisionAnim, multi-DPI clamp, h
   assert.match(petUi, /overflow-wrap:\s*anywhere/);
 
   const afPkg = JSON.parse(fs.readFileSync(path.resolve('plugins', 'agy-fast', 'package.json'), 'utf8'));
-  assert.equal(afPkg.version, '0.3.4');
+  const afPlugin = JSON.parse(fs.readFileSync(path.resolve('plugins', 'agy-fast', 'plugin.json'), 'utf8'));
+  assert.equal(afPkg.version, '0.3.5');
+  assert.equal(afPlugin.version, '0.3.5');
 });
 
 test('file-menu: reveals generated files in Explorer/Finder, opens HTML in default browser, and guards local paths', async () => {
@@ -5445,6 +5447,373 @@ test('Antigravity 2.38.0 compatibility: virtualized sidebar preserves layout, st
   assert.equal(emptyWrap.getAttribute('data-ag-cs-sb-folded'), null);
   assert.equal(vRowWrap.getAttribute('data-ag-cs-sb-children'), null);
   inst.destroy();
+});
+
+test('collectResumableConversations, resumeConversation, and DesktopNeko error status guards work end-to-end', async () => {
+  const submittedCalls = [];
+  const mkNode = (tag, attrs = {}, text = '') => {
+    const children = [];
+    const attrMap = new Map(Object.entries(attrs));
+    const node = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      children,
+      childNodes: children,
+      style: { setProperty() {}, removeProperty() {} },
+      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+      textContent: text,
+      isConnected: true,
+      appendChild(c) { children.push(c); c.parentNode = node; return c; },
+      remove() {},
+      contains: () => false,
+      closest(sel) {
+        let cur = node;
+        while (cur) {
+          if (sel === '[data-testid="agent-input-box"]' && cur.getAttribute('data-testid') === 'agent-input-box') return cur;
+          if (sel === '[data-testid="conversation-view"]' && cur.getAttribute('data-testid') === 'conversation-view') return cur;
+          cur = cur.parentNode || null;
+        }
+        return null;
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      getAttribute(k) { return attrMap.has(k) ? attrMap.get(k) : null; },
+      setAttribute(k, v) { attrMap.set(k, String(v)); },
+      removeAttribute(k) { attrMap.delete(k); },
+      hasAttribute(k) { return attrMap.has(k); },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 40 }),
+      querySelectorAll(sel) {
+        const out = [];
+        const parts = sel.split(',').map((s) => s.trim());
+        const matchOne = (c, s) => {
+          if (s === '[contenteditable="true"]') return c.getAttribute('contenteditable') === 'true';
+          if (s.startsWith('[data-testid="') && s.endsWith('"]')) return c.getAttribute('data-testid') === s.slice(14, -2);
+          if (s.startsWith('#') && !s.includes(' ')) return c.getAttribute('id') === s.slice(1);
+          return false;
+        };
+        const walk = (n) => {
+          for (const c of n.children || []) {
+            if (parts.some((p) => matchOne(c, p))) out.push(c);
+            walk(c);
+          }
+        };
+        walk(node);
+        return out;
+      },
+      querySelector(sel) { return node.querySelectorAll(sel)[0] || null; },
+    };
+    return node;
+  };
+
+  const html = mkNode('html');
+  const head = mkNode('head');
+  const body = mkNode('body');
+  html.appendChild(head);
+  html.appendChild(body);
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const storeState = {
+    userStatus: { email: 'next@gmail.com' },
+    trajectorySummaries: {
+      summaries: {
+        'cid-err-active-11111111': {
+          summary: 'Fix quota bug',
+          status: 1,
+          notFullyIdle: false,
+          latestExecutorTerminationReason: 1,
+          stepCount: 15,
+          lastModifiedTime: { seconds: nowSec - 10 },
+        },
+        'cid-run-bg-2222222222': {
+          summary: 'Background task',
+          status: 2,
+          notFullyIdle: true,
+          stepCount: 9,
+          lastModifiedTime: { seconds: nowSec - 5 },
+        },
+      },
+    },
+  };
+  const mockStore = { getState: () => storeState, subscribe: () => () => {} };
+  const mockSvc = {
+    async getCascadeTrajectory({ cascadeId }) {
+      if (cascadeId === 'cid-err-active-11111111') {
+        return {
+          status: 1,
+          steps: [
+            { status: 3, step: { case: 'userInput', value: { query: 'Fix quota bug' } } },
+            { status: 7, step: { case: 'errorMessage', value: { error: { errorCode: 429, userErrorMessage: 'Individual quota reached' } } } },
+          ],
+          executorMetadatas: [{ terminationReason: 1 }],
+        };
+      }
+      return { status: 2, steps: [{ status: 2, step: { case: 'plannerResponse', value: { thinking: '...' } } }] };
+    },
+  };
+
+  const convView = mkNode('div', { 'data-testid': 'conversation-view', 'data-cascade-id': 'cid-err-active-11111111' });
+  const inputBox = mkNode('div', { 'data-testid': 'agent-input-box' });
+  const editor = mkNode('div', { contenteditable: 'true' }, 'unsent draft');
+  inputBox.appendChild(editor);
+  convView.appendChild(inputBox);
+  body.appendChild(convView);
+
+  const fiber = {
+    memoizedProps: {
+      store: mockStore,
+      handleSubmit: (items, media, cb) => {
+        submittedCalls.push({ items, media });
+        return Promise.resolve();
+      },
+    },
+    dependencies: { firstContext: { memoizedValue: mockSvc, next: null } },
+    return: null,
+  };
+  editor.__reactFiber$test = fiber;
+  convView.__reactFiber$test = fiber;
+
+  const doc = {
+    documentElement: html,
+    head,
+    body,
+    hidden: false,
+    readyState: 'complete',
+    createElement: (t) => mkNode(t),
+    getElementById: (id) => html.querySelector('#' + id),
+    querySelector: (s) => html.querySelector(s),
+    querySelectorAll: (s) => html.querySelectorAll(s),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const timers = new Set();
+  const sandbox = {
+    console,
+    document: doc,
+    navigator: { language: 'zh-CN' },
+    location: { protocol: 'https:', host: '127.0.0.1:57040', pathname: '/c/cid-err-active-11111111', hash: '', href: 'https://127.0.0.1:57040/c/cid-err-active-11111111' },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); timers.add(id); return id; },
+    clearTimeout: (id) => { timers.delete(id); clearTimeout(id); },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    performance: { now: () => Date.now() },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    matchMedia: () => ({ matches: false }),
+    Math, Date, JSON, Map, Set, Array, Object, String, Number, Boolean, Promise, Uint8Array, Float32Array, Intl,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), sandbox);
+    const api = sandbox.window.__agClaudeStyle;
+
+    const list = api.collectResumableConversations();
+    assert.equal(list.length, 2);
+    assert.equal(list[0].cascadeId, 'cid-err-active-11111111');
+    assert.equal(list[0].reason, 'error');
+    assert.equal(list[0].isActivePage, true);
+    assert.equal(list[1].cascadeId, 'cid-run-bg-2222222222');
+    assert.equal(list[1].reason, 'running');
+
+    const ready = api.isResumeReady();
+    assert.equal(ready.ready, true);
+    assert.equal(ready.email, 'next@gmail.com');
+
+    const insp = await api.inspectConversationForResume('cid-err-active-11111111');
+    assert.equal(insp.ok, true);
+    assert.equal(insp.hasError, true);
+    assert.equal(insp.isRunning, false);
+    assert.equal(insp.needsResume, true);
+
+    const res = await api.resumeConversation('cid-err-active-11111111', { title: 'Fix quota bug' });
+    assert.equal(res.ok, true);
+    assert.equal(res.submitted, true);
+    assert.equal(submittedCalls.length, 1);
+    assert.equal(submittedCalls[0].items[0].chunk.value, '继续');
+    assert.equal(editor.textContent, 'unsent draft', 'Resume must preserve unsent user draft text');
+
+    const nekoSrc = fs.readFileSync(path.resolve('installer', 'watcher', 'DesktopNeko.cs'), 'utf8');
+    assert.match(nekoSrc, /string\.Equals\(lastStatus,\s*"INTERRUPTED"/, 'DesktopNeko must recognize INTERRUPTED transcript status');
+    assert.match(nekoSrc, /!string\.Equals\(existing\.DoneState,\s*"error"/, 'DesktopNeko must not overwrite live CDP error state with stale background running guess');
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    try { sandbox.window.__agClaudeStyle?.destroy?.(); } catch {}
+  }
+});
+
+test('quota sync does not deadlock microtasks when retrieveUserQuotaSummary is missing past 25s poll threshold', async () => {
+  const vm = require('node:vm');
+  let fakeNow = 1_700_000_000_000;
+  const FakeDate = class extends Date {
+    constructor(...args) {
+      super(args.length ? args[0] : fakeNow);
+    }
+    static now() {
+      return fakeNow;
+    }
+  };
+  const mkNode = (tag, attrs = {}, text = '') => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      attributes: { ...attrs },
+      children: [],
+      parentElement: null,
+      style: {},
+      classList: {
+        add() {},
+        remove() {},
+        contains() { return false; },
+      },
+      _text: text,
+      get textContent() {
+        return this._text || this.children.map((c) => c.textContent).join('');
+      },
+      set textContent(v) {
+        this._text = String(v || '');
+      },
+      get isConnected() {
+        return true;
+      },
+      getAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+      },
+      setAttribute(k, v) {
+        this.attributes[k] = String(v);
+      },
+      removeAttribute(k) {
+        delete this.attributes[k];
+      },
+      hasAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attributes, k);
+      },
+      appendChild(c) {
+        c.parentElement = el;
+        el.children.push(c);
+        return c;
+      },
+      remove() {},
+      addEventListener() {},
+      removeEventListener() {},
+      closest() { return null; },
+      querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const ch of n.children || []) {
+            if (sel.includes('[data-testid="conversation-view"]') && ch.getAttribute('data-testid') === 'conversation-view') out.push(ch);
+            else if (sel.includes('[data-testid="agent-input-box"]') && ch.getAttribute('data-testid') === 'agent-input-box') out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600, right: 800, bottom: 600 }),
+    };
+    return el;
+  };
+
+  const html = mkNode('html');
+  const head = mkNode('head');
+  const body = mkNode('body');
+  html.appendChild(head);
+  html.appendChild(body);
+  const convView = mkNode('div', { 'data-testid': 'conversation-view', 'data-cascade-id': 'cid-quota-deadlock-test' });
+  const inputBox = mkNode('div', { 'data-testid': 'agent-input-box' });
+  convView.appendChild(inputBox);
+  body.appendChild(convView);
+
+  const mockStore = {
+    getState: () => ({
+      userStatus: {
+        email: 'test@example.com',
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            { label: 'Claude Sonnet', quotaInfo: { remainingFraction: 0.75, resetTime: { seconds: Math.floor(fakeNow / 1000) + 3600 } } },
+          ],
+        },
+      },
+      trajectorySummaries: { summaries: {} },
+    }),
+    subscribe: () => () => {},
+  };
+  // Intentionally omit retrieveUserQuotaSummary so fetchQuotaData settles synchronously without hitting await.
+  const mockSvc = { async getCascadeTrajectory() { return { status: 2, steps: [] }; } };
+  const fiber = {
+    memoizedProps: { store: mockStore },
+    dependencies: { firstContext: { memoizedValue: mockSvc, next: null } },
+    return: null,
+  };
+  convView.__reactFiber$test = fiber;
+  inputBox.__reactFiber$test = fiber;
+
+  const doc = {
+    documentElement: html,
+    head,
+    body,
+    hidden: false,
+    visibilityState: 'visible',
+    readyState: 'complete',
+    createElement: (t) => mkNode(t),
+    getElementById: (id) => html.querySelector('#' + id),
+    querySelector: (s) => html.querySelector(s),
+    querySelectorAll: (s) => html.querySelectorAll(s),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const timers = new Set();
+  const intervals = [];
+  let nekoCalls = 0;
+  const sandbox = {
+    console,
+    document: doc,
+    navigator: { language: 'zh-CN' },
+    location: { protocol: 'https:', host: '127.0.0.1:57100', pathname: '/c/cid-quota-deadlock-test', hash: '', href: 'https://127.0.0.1:57100/c/cid-quota-deadlock-test' },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); timers.add(id); return id; },
+    clearTimeout: (id) => { timers.delete(id); clearTimeout(id); },
+    setInterval: (fn) => { intervals.push(fn); return intervals.length; },
+    clearInterval: () => {},
+    performance: { now: () => fakeNow },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    matchMedia: () => ({ matches: false }),
+    __agCsNekoBinding: () => { nekoCalls += 1; },
+    Math, Date: FakeDate, JSON, Map, Set, Array, Object, String, Number, Boolean, Promise, Uint8Array, Float32Array, Intl,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), sandbox);
+    await new Promise((r) => setTimeout(r, 20));
+    const initialCalls = nekoCalls;
+    assert.ok(initialCalls >= 1 && initialCalls <= 10, `expected bounded initial neko sync calls, got ${initialCalls}`);
+
+    // Advance past both 25s syncNekoToDesktop quotaPollMs and 30s pollTimer threshold
+    fakeNow += 35_000;
+    for (const fn of intervals) fn();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const callsAfterThreshold = nekoCalls - initialCalls;
+    assert.ok(
+      callsAfterThreshold <= 10,
+      `syncNekoToDesktop/fetchQuotaData entered runaway microtask recursion after 35s (${callsAfterThreshold} calls)`
+    );
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    try { sandbox.window.__agClaudeStyle?.destroy?.(); } catch {}
+  }
 });
 
 

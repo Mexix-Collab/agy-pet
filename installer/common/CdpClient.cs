@@ -1621,10 +1621,45 @@ namespace AgyClaudeStyle
             catch { }
         }
 
+        public static bool IsAntigravityRunInBackgroundEnabled()
+        {
+            try
+            {
+                string appData = Environment.GetEnvironmentVariable("APPDATA");
+                if (string.IsNullOrEmpty(appData))
+                {
+                    appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                }
+                string storagePath = Path.Combine(appData, "Antigravity", "app_storage.json");
+                if (!File.Exists(storagePath)) return false;
+                Dictionary<string, object> items = MiniJson.ParseObject(File.ReadAllText(storagePath, Encoding.UTF8));
+                object val;
+                if (items != null && items.TryGetValue("runInBackground", out val) && val != null)
+                {
+                    if (val is bool) return (bool)val;
+                    return string.Equals(Convert.ToString(val).Trim(), "true", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch { }
+            return false;
+        }
+
         public static bool CloseAntigravityGracefully(int waitMs, bool forceKillOnTimeout)
         {
+            // 先记录关闭前健康状态，避免因 CloseMainWindow() 将窗口退回后台托盘后误判为“无窗口僵尸”并强杀
+            bool hadVisBefore;
+            bool anyHungBefore;
+            double ageBefore;
+            InspectAntigravityHealth(out hadVisBefore, out anyHungBefore, out ageBefore);
+
             // 1. 优先尝试通过 CDP Browser.close 触发 Electron 原生 app.quit（可绕过托盘驻留并优雅关闭 language_server 进程树）
-            TryCloseBrowserViaCdp(1200);
+            bool cdpCloseSent = TryCloseBrowserViaCdp(1200);
+
+            // 若未开启 CDP、处于温和重启模式、窗口健康可见且开启了 runInBackground，发送 WM_CLOSE 只会把主窗关退到托盘后台，直接温和放弃以免打断用户
+            if (!forceKillOnTimeout && !cdpCloseSent && hadVisBefore && !anyHungBefore && IsAntigravityRunInBackgroundEnabled())
+            {
+                return false;
+            }
 
             // 2. 同时给可见主窗发 CloseMainWindow 作为常规退出信号
             try
@@ -1659,11 +1694,13 @@ namespace AgyClaudeStyle
             {
                 if (!forceKillOnTimeout)
                 {
-                    // 若调用方要求温和关闭，仅当主窗口已无响应或只剩无窗口僵尸进程时才允许强杀恢复
+                    // 仅当关闭前就已经无窗口僵尸或无响应（或此刻已无响应）时才允许温和路径清理，绝不因为 CloseMainWindow 把窗口收进托盘而强杀宿主
                     bool hasVis;
                     bool anyHung;
                     double ageSec;
                     InspectAntigravityHealth(out hasVis, out anyHung, out ageSec);
+                    bool wasAlreadyStuck = !hadVisBefore || anyHungBefore;
+                    if (!anyHung && !wasAlreadyStuck) return false;
                     if (hasVis && !anyHung) return false;
                 }
 

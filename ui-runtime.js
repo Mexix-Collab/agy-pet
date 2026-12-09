@@ -779,7 +779,19 @@
         cached.lastModifiedSec === lastModSec &&
         (isCloudSum ? true : cachedSumSteps === stepCount);
       if (!sameVersion) {
-        staleIds.push([id, sum, stepCount, lastModSec]);
+        if (stepCount === 0 && lastModSec === 0) {
+          usageRecords.set(id, {
+            cascadeId: String(id),
+            stepCount: 0,
+            summaryStepCount: 0,
+            lastModifiedSec: 0,
+            subagent: typeof usageCore?.isSubagentSummary === 'function' ? usageCore.isSubagentSummary(sum) : false,
+            calls: 0,
+            days: {},
+          });
+        } else {
+          staleIds.push([id, sum, stepCount, lastModSec]);
+        }
       }
     }
     for (const oldId of Array.from(usageRecords.keys())) {
@@ -793,11 +805,13 @@
       return;
     }
 
+    staleIds.sort((a, b) => b[3] - a[3]);
     usageLoading = true;
     renderHomePanel();
     try {
-      const CONCURRENCY = 6;
+      const CONCURRENCY = 2;
       for (let i = 0; i < staleIds.length && !destroyed; i += CONCURRENCY) {
+        if (!document.querySelector('.agy-home')) break;
         const batch = staleIds.slice(i, i + CONCURRENCY);
         await Promise.all(
           batch.map(async ([id, sum, stepCount, lastModSec]) => {
@@ -810,7 +824,7 @@
               if (res) {
                 const rec = usageCore.analyzeTrajectoryForUsage(res, sum, id);
                 usageRecords.set(id, rec);
-              } else if (isCloudSum) {
+              } else {
                 usageRecords.set(id, {
                   cascadeId: String(id),
                   stepCount: 0,
@@ -824,6 +838,13 @@
             } catch {}
           })
         );
+        if (!destroyed && ((i / CONCURRENCY) % 5 === 4)) {
+          usageHasData = true;
+          renderHomePanel();
+        }
+        if (i + CONCURRENCY < staleIds.length && !destroyed) {
+          await new Promise((r) => setTimeout(r, document.hidden ? 350 : 140));
+        }
       }
       if (!destroyed) {
         usageHasData = true;
@@ -1414,6 +1435,7 @@
   let cachedQuotaData = null;
   let quotaFetchPromise = null;
   let lastQuotaFetchAt = 0;
+  let lastNekoQuotaTriggerAt = 0;
   let accountsSnapshot = null;
   let lastAutoSwitchSignalAt = 0;
 
@@ -1674,9 +1696,12 @@
     const h = ensureHooks(true);
     if (!h) return cachedQuotaData;
     const now = Date.now();
-    if (!force && cachedQuotaData && now - lastQuotaFetchAt < 25000) return cachedQuotaData;
+    if (!force && now - lastQuotaFetchAt < (cachedQuotaData ? 25000 : 5000)) return cachedQuotaData;
     if (quotaFetchPromise) return quotaFetchPromise;
-    quotaFetchPromise = (async () => {
+    // Use local reference + settled flag so synchronous async-IIFE completion never leaves a permanently fulfilled quotaFetchPromise.
+    let settled = false;
+    let p = null;
+    p = (async () => {
       try {
         let raw = null;
         if (typeof h.svc?.retrieveUserQuotaSummary === 'function') {
@@ -1687,13 +1712,15 @@
           cachedQuotaData = usageCore.normalizeQuotaData(raw, st, st?.credits || null, getLang());
           syncQuotaAndCheckAutoSwitch(cachedQuotaData, st);
         }
-        lastQuotaFetchAt = Date.now();
       } catch {} finally {
-        quotaFetchPromise = null;
+        lastQuotaFetchAt = Date.now();
+        settled = true;
+        if (p && quotaFetchPromise === p) quotaFetchPromise = null;
       }
       return cachedQuotaData;
     })();
-    return quotaFetchPromise;
+    quotaFetchPromise = settled ? null : p;
+    return p;
   }
 
   function getActiveQuotaForInfo(data, card) {
@@ -2628,17 +2655,28 @@
   function isSummaryRunning(s) {
     if (!s || typeof s !== 'object') return false;
     if (
+      s.status === 1 &&
+      !s.notFullyIdle &&
+      Number(s.backgroundTaskCount || 0) === 0 &&
+      !s.hasRunningSubagents &&
+      Number(s.activeSubagentCount || 0) === 0 &&
+      (s.latestExecutorTerminationReason === 1 || s.latestExecutorTerminationReason === 2)
+    ) {
+      return false;
+    }
+    if (
       s.notFullyIdle ||
       s.hasRunningSubagents ||
+      (Array.isArray(s.waitingSteps) && s.waitingSteps.length > 0) ||
       Number(s.activeSubagentCount || 0) > 0 ||
       Number(s.backgroundTaskCount || 0) > 0
     ) {
       return true;
     }
-    if (s.status === 2) return true;
+    if (s.status === 2 || s.status === 4) return true;
     if (typeof s.status === 'string') {
       const u = s.status.toUpperCase();
-      if (u.includes('RUNNING')) return true;
+      if (u.includes('RUNNING') || u.includes('BUSY')) return true;
     }
     return false;
   }
@@ -2667,7 +2705,8 @@
       if (Array.isArray(steps)) {
         fiberStepsLen = steps.length;
         for (let i = Math.max(0, steps.length - 6); i < steps.length; i++) {
-          if (steps[i]?.status === 1 || steps[i]?.status === 2) {
+          const stCode = steps[i]?.status;
+          if (stCode === 1 || stCode === 2 || stCode === 8 || stCode === 11) {
             fiberRunning = true;
             break;
           }
@@ -2740,11 +2779,21 @@
       typeof usageCore?.tsSec === 'function' ? usageCore.tsSec(sum?.lastModifiedTime) : Number(sum?.lastModifiedTime?.seconds || 0)
     );
     const { domSig, domRunning } = getDomConvoSignal(cascadeId);
+    const sumHasExplicitError = Boolean(
+      sum &&
+        sum.status === 1 &&
+        !sum.notFullyIdle &&
+        Number(sum.backgroundTaskCount || 0) === 0 &&
+        !sum.hasRunningSubagents &&
+        Number(sum.activeSubagentCount || 0) === 0 &&
+        (sum.latestExecutorTerminationReason === 1 || sum.latestExecutorTerminationReason === 2)
+    );
     const running = !!(
       isSummaryRunning(sum) ||
       liveState?.status === 2 ||
-      (liveState && liveState.fullyIdle === false) ||
-      domRunning
+      liveState?.status === 4 ||
+      (liveState && liveState.fullyIdle === false && liveState.status !== 1 && !sumHasExplicitError) ||
+      (!sumHasExplicitError && liveState?.status !== 1 && domRunning)
     );
 
     // Discover child subagents belonging to this conversation
@@ -2811,7 +2860,17 @@
     const recentlySubmitted = now - lastUserSubmitAt < 12000;
     const isHot = running || Boolean(entry.data?.isRunning) || Boolean(crabState?.wasRunning) || recentlySubmitted;
     const hasDesktopPet = cfg.desktopPet !== false && typeof window.__agCsNekoBinding === 'function';
-    const ttlMs = isHot ? 700 : document.hidden ? (hasDesktopPet ? 1200 : 15000) : 3500;
+    const ttlMs = isHot
+      ? liveProv && !changed
+        ? 8000
+        : !changed
+        ? 1500
+        : 700
+      : document.hidden
+      ? hasDesktopPet
+        ? 3000
+        : 15000
+      : 3500;
     if (!force && !changed && entry.data && now - entry.lastAt < ttlMs) {
       return entry.data;
     }
@@ -2866,7 +2925,8 @@
             childMetaList.slice(0, 12).map(async (cm) => {
               const cachedSub = subagentTrajCache.get(cm.id);
               const subIsCloud = Boolean(cm.summaryObj?.cloud === true || cloudOnlyCascadeIds.has(cm.id));
-              if (!subIsCloud && cachedSub && cachedSub.stepCount === cm.stepCount && cachedSub.status === 1 && cm.status === 1) {
+              const subSettled = !isSummaryRunning(cm.summaryObj) && cm.status !== 2 && cm.status !== 4;
+              if (subSettled && cachedSub && cachedSub.stepCount === cm.stepCount && cachedSub.status === cm.status) {
                 return { ...cm, analysis: cachedSub.analysis };
               }
               try {
@@ -2898,15 +2958,37 @@
             Number(analyzed.pendingBgTasks || 0) > 0 ||
               Number(sum?.backgroundTaskCount || 0) > 0
           );
-          if (hasPendingBg) {
+          if (hasPendingBg && !analyzed.hasError && !analyzed.isStopped) {
             analyzed.pendingBgTasks = Math.max(1, Number(analyzed.pendingBgTasks || 0));
           }
-          if (running || subRunning || hasPendingBg) {
+          const sumWaitingSteps = Array.isArray(sum?.waitingSteps) ? sum.waitingSteps : [];
+          if (sumWaitingSteps.length > 0 && !analyzed.hasError && !analyzed.isStopped) {
+            analyzed.isWaiting = true;
+            analyzed.isRunning = true;
+            for (const ws of sumWaitingSteps) {
+              const wStep = ws?.step || ws;
+              const wCase = wStep?.step?.case || '';
+              const wTool = String(wStep?.metadata?.toolCall?.name || '');
+              if (wCase === 'askQuestion' || wTool === 'ask_question' || wTool === 'default_api:ask_question') {
+                analyzed.isAskingQuestion = true;
+                const q = String(wStep?.step?.value?.questions?.[0]?.question || '').replace(/\s+/g, ' ').trim();
+                if (q && !analyzed.waitingQuestionText) analyzed.waitingQuestionText = q;
+              }
+            }
+          }
+          const terminalBlocked = Boolean((analyzed.hasError || analyzed.isStopped) && !analyzed.isRunning && !subRunning && !isSummaryRunning(sum) && liveState?.status !== 2 && liveState?.status !== 4);
+          if (terminalBlocked) {
+            analyzed.isRunning = false;
+            analyzed.isThinking = false;
+            analyzed.isWaiting = false;
+            analyzed.isAskingQuestion = false;
+            analyzed.awaitingNextTurn = false;
+          } else if (running || subRunning || hasPendingBg) {
             analyzed.isRunning = true;
             const hasLiveToolStep = Boolean(analyzed.recentSteps?.some((s) => s.status === 1 || s.status === 2));
-            if (hasPendingBg && !analyzed.isThinking && !hasLiveToolStep) {
+            if (hasPendingBg && !analyzed.isThinking && !hasLiveToolStep && !analyzed.isWaiting) {
               analyzed.isBackgroundSuspended = true;
-            } else if (!analyzed.isThinking && running && !hasLiveToolStep && !subRunning) {
+            } else if (!analyzed.isThinking && !analyzed.isWaiting && running && !hasLiveToolStep && !subRunning) {
               analyzed.isThinking = true;
             }
           }
@@ -3049,6 +3131,8 @@
     taskPanel: null,
     taskExpanded: false,
     taskDoneState: '', // '' | 'done' | 'error'
+    dismissedErrSig: '',
+    lastAutoQuotaSwitchSig: '',
     taskStartedAt: 0,
     idleConfirmSince: 0,
     idleConfirmTimer: null,
@@ -3501,7 +3585,7 @@
             const freshQ = buildQuotaDisplayInfo(crabState.lastInfo, crabState.anchor);
             renderQuotaCard(freshQ);
           }
-          syncNekoToDesktop(crabState.lastInfo, true);
+          syncNekoToDesktop(crabState.lastInfo, true, { skipQuotaFetch: true });
         })
         .catch(() => {});
     }
@@ -3835,7 +3919,7 @@
       if (!cachedQuotaData || Date.now() - lastQuotaFetchAt > 15000) {
         fetchQuotaData(false)
           .then(() => {
-            if (!destroyed) syncNekoToDesktop(crabState.lastInfo, true);
+            if (!destroyed) syncNekoToDesktop(crabState.lastInfo, true, { skipQuotaFetch: true });
           })
           .catch(() => {});
       }
@@ -3928,6 +4012,13 @@
         label: (prioRetOn ? '☑ ' : '☐ ') + (zh ? '优先号5h恢复自动切回' : 'Auto-Return Priority on 5h Reset'),
         action: () => {
           sendAccountAction({ type: 'setPriorityReturn', enabled: !prioRetOn });
+        },
+      });
+      const autoResOn = accountsSnapshot?.autoResumeEnabled !== false;
+      accMenuItems.push({
+        label: (autoResOn ? '☑ ' : '☐ ') + (zh ? '切号后自动继续中断对话' : 'Auto-Resume Chat After Switch'),
+        action: () => {
+          sendAccountAction({ type: 'setAutoResume', enabled: !autoResOn });
         },
       });
     }
@@ -4323,8 +4414,12 @@
     const zh = isZh();
     const isRunning = Boolean(info?.isRunning);
     const isThinking = Boolean(info?.isThinking);
+    const isWaiting = Boolean(info?.isWaiting);
+    const isAsking = Boolean(info?.isAskingQuestion);
     const hasError = Boolean(info?.hasError);
-    const doneState = crabState.taskDoneState;
+    const errSigNow = `${crabState.activeCascadeId || ''}:${info?.steps || 0}:${info?.lastErrorMessage || ''}`;
+    const errDismissed = Boolean(crabState.dismissedErrSig && crabState.dismissedErrSig === errSigNow);
+    const doneState = isRunning ? '' : crabState.taskDoneState || (hasError && !errDismissed ? 'error' : '');
     const stepsCount = resolveTurnSteps(info);
     const callsCount = Number(info?.calls || 0);
     const subRunning = Array.isArray(info?.subagents) ? info.subagents.filter((s) => s.isRunning).length : 0;
@@ -4336,7 +4431,7 @@
       return;
     }
 
-    const stateTag = isRunning ? (isThinking ? 'thinking' : 'running') : doneState === 'error' || hasError ? 'error' : 'done';
+    const stateTag = isRunning ? (isWaiting ? 'waiting' : isThinking ? 'thinking' : 'running') : doneState === 'error' || hasError ? 'error' : 'done';
     const elapsedSec = isRunning
       ? crabState.taskStartedAt
         ? Math.max(1, Math.round((Date.now() - crabState.taskStartedAt) / 1000))
@@ -4363,7 +4458,11 @@
       : '';
 
     let pillText = '';
-    if (stateTag === 'thinking') {
+    if (stateTag === 'waiting') {
+      pillText = isAsking
+        ? (zh ? `❓ AI向你提问，等你回答${elapsedTxt ? ' · ' + elapsedTxt : ''}` : `❓ AI asked a question${elapsedTxt ? ' · ' + elapsedTxt : ''}`)
+        : (zh ? `⏳ 等你确认操作${elapsedTxt ? ' · ' + elapsedTxt : ''}` : `⏳ Waiting for approval${elapsedTxt ? ' · ' + elapsedTxt : ''}`);
+    } else if (stateTag === 'thinking') {
       pillText = zh
         ? `✦ 思考中 · ${stepsCount > 0 ? `${stepsCount}步` : `第${callsCount || 1}轮`}${elapsedTxt ? ' · ' + elapsedTxt : ''}`
         : `✦ Thinking · ${stepsCount} steps${elapsedTxt ? ' · ' + elapsedTxt : ''}`;
@@ -4438,7 +4537,7 @@
         return;
       }
       syncNekoToDesktop(crabState.lastInfo, false);
-    }, 1000);
+    }, 2000);
   }
 
   function isSummaryEntryRunning(s, nowMs) {
@@ -4447,16 +4546,25 @@
     const hasBgOrSub = Boolean(
       Number(s.backgroundTaskCount || 0) > 0 ||
         s.hasRunningSubagents ||
+        (Array.isArray(s.waitingSteps) && s.waitingSteps.length > 0) ||
         Number(s.activeSubagentCount || 0) > 0
     );
+    if (
+      s.status === 1 &&
+      !s.notFullyIdle &&
+      !hasBgOrSub &&
+      (s.latestExecutorTerminationReason === 1 || s.latestExecutorTerminationReason === 2)
+    ) {
+      return false;
+    }
     if (lastModSec > 0 && nowMs / 1000 - lastModSec > (hasBgOrSub ? 3600 : 600)) {
       return false;
     }
     if (s.notFullyIdle || hasBgOrSub) return true;
-    if (s.status === 2) return true;
+    if (s.status === 2 || s.status === 4) return true;
     if (typeof s.status === 'string') {
       const u = s.status.toUpperCase();
-      if (u.includes('RUNNING')) return true;
+      if (u.includes('RUNNING') || u.includes('BUSY')) return true;
     }
     return false;
   }
@@ -4500,17 +4608,22 @@
             Number(s.activeSubagentCount || 0) > 0 ||
             Number(cached?.pendingBgTasks || 0) > 0
         );
+        const summaryExplicitErr = Boolean(
+          s.status === 1 &&
+            !s.notFullyIdle &&
+            !hasBgSignal &&
+            s.latestExecutorTerminationReason === 1
+        );
+        const cachedErr = Boolean(cached && cached.hasError && !cached.isRunning);
         const turnExplicitlyDone = Boolean(
           !hasBgSignal &&
             cached &&
             Number(cached.steps || 0) >= rawStepCount &&
-            cached.turnSteps > 0 &&
-            !cached.isRunning &&
-            !cached.awaitingNextTurn
+            (cached.hasError || cached.isStopped || (cached.turnSteps > 0 && !cached.isRunning && !cached.awaitingNextTurn))
         );
-        const summaryRunning = !turnExplicitlyDone && isSummaryEntryRunning(s, now);
-        const cachedRunning = Boolean(cached?.isRunning && lastModSec > 0 && now / 1000 - lastModSec <= 600);
-        const recentlyGrew = Boolean(!turnExplicitlyDone && (stepGrew || (tr && tr.activeUntil > now)));
+        const summaryRunning = !turnExplicitlyDone && !cachedErr && !summaryExplicitErr && isSummaryEntryRunning(s, now);
+        const cachedRunning = Boolean(cached?.isRunning && !cachedErr && lastModSec > 0 && now / 1000 - lastModSec <= 600);
+        const recentlyGrew = Boolean(!turnExplicitlyDone && !cachedErr && !summaryExplicitErr && (stepGrew || (tr && tr.activeUntil > now)));
         const running = summaryRunning || cachedRunning || recentlyGrew;
 
         if (running) {
@@ -4539,18 +4652,35 @@
             if (stepGrew) tr.activeUntil = now + 4500;
           }
           // Throttled live detail fetch for background running conversations, then push immediately!
-          if (now - tr.lastFetchAt >= 1200) {
+          if (now - tr.lastFetchAt >= 2500) {
             tr.lastFetchAt = now;
-            fetchActiveConvo(cid, true)
+            fetchActiveConvo(cid, false)
               .then(() => {
-                if (!destroyed) syncNekoToDesktop(crabState.lastInfo, false);
+                if (!destroyed) syncNekoToDesktop(crabState.lastInfo, false, { skipQuotaFetch: true });
               })
               .catch(() => {});
           }
         } else if (tr && tr.wasRunning) {
           tr.wasRunning = false;
-          tr.doneState = cached?.hasError ? 'error' : 'done';
+          tr.doneState = cachedErr || summaryExplicitErr || cached?.hasError ? 'error' : 'done';
           tr.doneAt = now;
+        } else if (!running && (cachedErr || summaryExplicitErr) && lastModSec > 0 && now / 1000 - lastModSec <= 300) {
+          if (!tr) {
+            tr = {
+              startedAt: lastModSec * 1000,
+              startSteps: Math.max(0, rawStepCount - 1),
+              wasRunning: false,
+              doneState: 'error',
+              doneAt: lastModSec * 1000,
+              lastSteps: Math.max(1, Number(cached?.turnSteps || rawStepCount || 1)),
+              lastFetchAt: 0,
+              activeUntil: 0,
+            };
+            bgConvoTrack.set(cid, tr);
+          } else if (!tr.doneState) {
+            tr.doneState = 'error';
+            tr.doneAt = tr.doneAt || lastModSec * 1000;
+          }
         }
         if (!tr) continue;
         // Expire old completed background items after 120s
@@ -4600,10 +4730,32 @@
           : '';
 
         const stageInfo = resolveTaskStageInfo(cached, activeLabel, zh);
+        const bgWaitingSteps = Array.isArray(s.waitingSteps) ? s.waitingSteps : [];
+        let bgWaitingQuestionText = String(cached?.waitingQuestionText || '').trim();
+        const bgAskingQuestion = Boolean(
+          cached?.isAskingQuestion ||
+            bgWaitingSteps.some((w) => {
+              const ws = w?.step || w;
+              const wc = ws?.step?.case || '';
+              const wt = String(ws?.metadata?.toolCall?.name || '');
+              const isAsk = wc === 'askQuestion' || wt === 'ask_question' || wt === 'default_api:ask_question';
+              if (isAsk && !bgWaitingQuestionText) {
+                const q = String(ws?.step?.value?.questions?.[0]?.question || '').replace(/\s+/g, ' ').trim();
+                if (q) bgWaitingQuestionText = q;
+              }
+              return isAsk;
+            })
+        );
+        const bgWaiting = Boolean(cached?.isWaiting || bgWaitingSteps.length > 0);
         let workState = 'idle';
         let statusText = '';
         if (running) {
-          if (cached?.isThinking) {
+          if (bgWaiting) {
+            workState = 'waiting';
+            statusText = bgAskingQuestion
+              ? (zh ? `❓ AI向你提问，等你回答 (${elapsedSec}s)` : `❓ AI asked a question (${elapsedSec}s)`)
+              : (zh ? `⏳ 等你确认操作 (${elapsedSec}s)` : `⏳ Waiting for approval (${elapsedSec}s)`);
+          } else if (cached?.isThinking) {
             workState = 'thinking';
             statusText = stageInfo.hasStage
               ? `✦ ${stageInfo.stageLabel} (${elapsedSec}s)`
@@ -4625,7 +4777,9 @@
             : `✓ Done${deltaSteps > 0 ? ` · ${deltaSteps}` : ''} (${elapsedSec}s)`;
         } else if (tr.doneState === 'error') {
           workState = 'error';
-          statusText = zh ? `! 任务遇到异常` : `! Task warning`;
+          statusText = cached?.isQuotaError
+            ? (zh ? `! 额度已用尽` : `! Quota reached`)
+            : (zh ? `! 任务遇到异常` : `! Task warning`);
         }
         if (statusText) {
           const bgSubTotal = Math.max(
@@ -4634,6 +4788,18 @@
             Number(s.subagentCount || 0)
           );
           const bgAgentMode = bgSubTotal > 0 ? 'multi' : 'single';
+          const bgDetailLinesRaw =
+            stageInfo.detailLines ||
+            recent
+              .map((x) => {
+                const icon = x.status === 1 || x.status === 2 ? '⟳ ' : x.status === 4 || x.status === 6 || x.status === 7 || x.status === 12 ? '! ' : '✓ ';
+                return icon + formatStepLabel(x, zh);
+              })
+              .filter(Boolean);
+          const bgDetailLines =
+            workState === 'waiting' && bgAskingQuestion && bgWaitingQuestionText
+              ? [`❓ ${bgWaitingQuestionText.slice(0, 88)}`, ...bgDetailLinesRaw].slice(0, 6)
+              : bgDetailLinesRaw;
           tasks.push({
             id: cid,
             shortTitle: shortTitleLabel(title, cid.slice(0, 6)),
@@ -4647,14 +4813,7 @@
             agentMode: bgAgentMode,
             subagentRunning: bgSubRunning,
             subagentTotal: bgSubTotal,
-            detailLines:
-              stageInfo.detailLines ||
-              recent
-                .map((x) => {
-                  const icon = x.status === 1 || x.status === 2 ? '⟳ ' : x.status === 4 || x.status === 6 ? '! ' : '✓ ';
-                  return icon + formatStepLabel(x, zh);
-                })
-                .filter(Boolean),
+            detailLines: bgDetailLines,
           });
         }
       }
@@ -4663,13 +4822,14 @@
     return tasks;
   }
 
-  function syncNekoToDesktop(info, force = false) {
+  function syncNekoToDesktop(info, force = false, opts = null) {
     try {
       const send = window.__agCsNekoBinding;
       if (typeof send !== 'function') return;
       const isRunning = Boolean(info?.isRunning);
       const isThinking = Boolean(info?.isThinking);
       const isWaiting = Boolean(info?.isWaiting);
+      const isAskingQuestion = Boolean(info?.isAskingQuestion);
       const mood = crabState.root?.getAttribute('data-ag-cs-mood') || 'idle';
       const desktopPose =
         mood === 'thinking'
@@ -4717,14 +4877,18 @@
       const stageInfo = resolveTaskStageInfo(info, activeLabel, zh);
       let workState = 'idle';
       let statusText = '';
+      const errSigNow = `${info?.cascadeId || crabState.activeCascadeId || ''}:${info?.steps || 0}:${info?.lastErrorMessage || ''}`;
+      const errDismissed = Boolean(crabState.dismissedErrSig && crabState.dismissedErrSig === errSigNow);
       if (isRunning) {
         if (isWaiting) {
           workState = 'waiting';
-          statusText = stageInfo.hasStage
-            ? `⏳ ${stageInfo.stageLabel}${elapsedSec > 0 ? ` (${elapsedSec}s)` : ''}`
-            : zh
-            ? `⏳ 等待你的确认${elapsedSec > 0 ? ` (${elapsedSec}s)` : ''}`
-            : `⏳ Waiting for approval`;
+          statusText = isAskingQuestion
+            ? (zh
+                ? `❓ AI向你提问，等你回答${elapsedSec > 0 ? ` (${elapsedSec}s)` : ''}`
+                : `❓ AI asked a question${elapsedSec > 0 ? ` (${elapsedSec}s)` : ''}`)
+            : (zh
+                ? `⏳ 等你确认操作${elapsedSec > 0 ? ` (${elapsedSec}s)` : ''}`
+                : `⏳ Waiting for approval${elapsedSec > 0 ? ` (${elapsedSec}s)` : ''}`);
         } else if (isThinking) {
           workState = 'thinking';
           statusText = stageInfo.hasStage
@@ -4745,9 +4909,11 @@
         statusText = zh
           ? `✓ 任务已完成${steps > 0 && steps <= 99 ? ` · 本轮${steps}步` : ''}${elapsedSec > 0 ? ` (${elapsedSec}s)` : ''}`
           : `✓ Task completed${steps > 0 ? ` (${steps} steps)` : ''}`;
-      } else if (crabState.taskDoneState === 'error') {
+      } else if (crabState.taskDoneState === 'error' || (!isRunning && info?.hasError && !errDismissed)) {
         workState = 'error';
-        statusText = zh ? `! 任务遇到异常` : `! Task warning`;
+        statusText = info?.isQuotaError
+          ? (zh ? `! 额度已用尽` : `! Quota reached`)
+          : (zh ? `! 任务遇到异常` : `! Task warning`);
       }
 
       const primaryCid = String(info?.cascadeId || crabState.activeCascadeId || '');
@@ -4766,14 +4932,20 @@
           document.title?.replace(/\s*-\s*Antigravity.*$/i, '') ||
           ''
       ).trim();
-      const detailLines =
+      const detailLinesRaw =
         stageInfo.detailLines ||
         recent
           .map((s) => {
-            const icon = s.status === 1 || s.status === 2 ? '⟳ ' : s.status === 4 || s.status === 6 ? '! ' : '✓ ';
+            const icon = s.status === 1 || s.status === 2 ? '⟳ ' : s.status === 4 || s.status === 6 || s.status === 7 || s.status === 12 ? '! ' : '✓ ';
             return icon + formatStepLabel(s, zh);
           })
           .filter(Boolean);
+      const detailLines =
+        workState === 'error' && info?.lastErrorMessage
+          ? [`! ${String(info.lastErrorMessage).replace(/\s+/g, ' ').trim().slice(0, 88)}`, ...detailLinesRaw].slice(0, 6)
+          : workState === 'waiting' && isAskingQuestion && info?.waitingQuestionText
+          ? [`❓ ${String(info.waitingQuestionText).replace(/\s+/g, ' ').trim().slice(0, 88)}`, ...detailLinesRaw].slice(0, 6)
+          : detailLinesRaw;
       const primarySubTotal = Math.max(
         subRunning,
         Array.isArray(info?.subagents) ? info.subagents.length : 0,
@@ -4787,7 +4959,7 @@
               taskTitle: primaryTitle || (zh ? '当前对话任务' : 'Active Task'),
               workState,
               running: isRunning,
-              doneState: crabState.taskDoneState || '',
+              doneState: isRunning ? '' : (crabState.taskDoneState || (workState === 'error' ? 'error' : '')),
               statusText,
               steps,
               elapsedSec,
@@ -4803,10 +4975,15 @@
       let quotaSummary = '';
       try {
         const quotaPollMs = 25000;
-        if (!cachedQuotaData || Date.now() - lastQuotaFetchAt > quotaPollMs || info?.hasError) {
-          fetchQuotaData(Boolean(info?.hasError))
+        const nowQuotaMs = Date.now();
+        const errQuotaDue = Boolean(info?.hasError) && nowQuotaMs - lastQuotaFetchAt > 20000;
+        const quotaMissingDue = !cachedQuotaData && nowQuotaMs - lastQuotaFetchAt > 5000;
+        const quotaAgeDue = Boolean(cachedQuotaData) && nowQuotaMs - lastQuotaFetchAt > quotaPollMs;
+        if (!opts?.skipQuotaFetch && nowQuotaMs - lastNekoQuotaTriggerAt >= 5000 && (quotaMissingDue || quotaAgeDue || errQuotaDue)) {
+          lastNekoQuotaTriggerAt = nowQuotaMs;
+          fetchQuotaData(errQuotaDue)
             .then(() => {
-              if (!destroyed) syncNekoToDesktop(crabState.lastInfo, false);
+              if (!destroyed) syncNekoToDesktop(crabState.lastInfo, false, { skipQuotaFetch: true });
             })
             .catch(() => {});
         }
@@ -4825,7 +5002,7 @@
           mood,
           workState,
           running: isRunning,
-          doneState: crabState.taskDoneState || '',
+          doneState: isRunning ? '' : (crabState.taskDoneState || (workState === 'error' ? 'error' : '')),
           statusText,
           taskTitle: primaryTitle,
           steps,
@@ -4859,6 +5036,9 @@
       const actEl = ev.target && ev.target.closest ? ev.target.closest('[data-act]') : null;
       const act = actEl ? actEl.getAttribute('data-act') : 'toggle';
       if (act === 'dismiss') {
+        if (crabState.lastInfo?.hasError) {
+          crabState.dismissedErrSig = `${crabState.activeCascadeId || ''}:${crabState.lastInfo?.steps || 0}:${crabState.lastInfo?.lastErrorMessage || ''}`;
+        }
         crabState.taskDoneState = '';
         crabState.taskExpanded = false;
         renderNekoTaskBubble(crabState.lastInfo);
@@ -5030,12 +5210,12 @@
         stopTaskLivePoll();
         return;
       }
-      fetchActiveConvo(cid, true).then((fresh) => {
+      fetchActiveConvo(cid, false).then((fresh) => {
         if (!destroyed && crabState.root && crabState.anchor && crabState.anchor.isConnected) {
           syncCrab(crabState.anchor, fresh || crabState.lastInfo);
         }
       });
-    }, 800);
+    }, 1500);
   }
 
   function unmountCrab() {
@@ -5075,6 +5255,8 @@
     crabState.roamTimer = null;
     crabState.idleConfirmTimer = null;
     crabState.idleConfirmSince = 0;
+    crabState.dismissedErrSig = '';
+    crabState.lastAutoQuotaSwitchSig = '';
     crabState.throwRaf = 0;
     crabState.squashRaf = 0;
     crabState.throwing = false;
@@ -5088,6 +5270,7 @@
     const isHomeCard = Boolean(activeCard?.closest?.('.agy-home') && !activeCard?.closest?.('[data-testid="conversation-view"]'));
     if (isHomeCard) return false;
     if (activeInfo?.isRunning || Number(activeInfo?.pendingBgTasks || 0) > 0) return true;
+    const explicitTerminal = Boolean((activeInfo?.hasError || activeInfo?.isStopped) && !activeInfo?.isRunning);
     try {
       const h = ensureHooks(true);
       const inputBox = activeCard?.closest?.('[data-testid="agent-input-box"]') || activeCard;
@@ -5111,7 +5294,9 @@
             }
           }
         }
+        if (explicitTerminal) return false;
       }
+      if (explicitTerminal) return false;
       const panels = document.querySelectorAll('[data-testid="running-items-panel"]');
       for (const p of panels) {
         if (String(p.className || '').includes('grid-rows-[1fr]')) {
@@ -5185,6 +5370,7 @@
       }
       stopTaskLivePoll();
       crabState.taskDoneState = '';
+      crabState.dismissedErrSig = '';
       crabState.taskExpanded = false;
       crabState.taskStartedAt = 0;
       crabState.taskStartStepCount = null;
@@ -5208,6 +5394,7 @@
 
     if (rawRunning) {
       crabState.idleConfirmSince = 0;
+      crabState.dismissedErrSig = '';
       if (crabState.idleConfirmTimer) {
         clearTimeout(crabState.idleConfirmTimer);
         crabState.idleConfirmTimer = null;
@@ -5231,6 +5418,54 @@
       if (currentCid) ensureTaskLivePoll(activeCard, currentCid);
       crabState.stage.quietSince = now;
       crabState.stage.asleep = false;
+    } else if (effectiveInfo?.hasError) {
+      // Explicit terminal error: settle immediately (no 2.4s-5.5s idle grace) even if window just attached
+      const wasPrevRunning = Boolean(crabState.wasRunning);
+      stopTaskLivePoll();
+      crabState.wasRunning = false;
+      crabState.idleConfirmSince = 0;
+      if (crabState.idleConfirmTimer) {
+        clearTimeout(crabState.idleConfirmTimer);
+        crabState.idleConfirmTimer = null;
+      }
+      const finalSteps = Math.max(resolveTurnSteps(effectiveInfo), crabState.lastTaskSteps || 0);
+      crabState.lastTaskSteps = finalSteps;
+      if (wasPrevRunning && crabState.taskStartedAt) {
+        crabState.lastTaskElapsedSec = Math.max(1, Math.round((now - crabState.taskStartedAt) / 1000));
+      }
+      const errSig = `${currentCid}:${effectiveInfo.steps || 0}:${effectiveInfo.lastErrorMessage || ''}`;
+      if (crabState.dismissedErrSig !== errSig) {
+        if (crabState.taskDoneState !== 'error') {
+          crabState.taskDoneState = 'error';
+          mascotCore.takeMoment(crabState.stage, 'error', now);
+          triggerNekoSquash(0.6);
+          needsStep = true;
+        }
+      }
+      const autoOn = !accountsSnapshot || accountsSnapshot.autoSwitchEnabled !== false;
+      if (
+        effectiveInfo.isQuotaError &&
+        autoOn &&
+        errSig !== crabState.lastAutoQuotaSwitchSig &&
+        now - lastAutoSwitchSignalAt > 15000
+      ) {
+        crabState.lastAutoQuotaSwitchSig = errSig;
+        lastAutoSwitchSignalAt = now;
+        try {
+          const h = ensureHooks(true);
+          const us = h?.store?.getState?.()?.userStatus || {};
+          const curEmail = String(us.email || us.user?.email || '').trim().toLowerCase();
+          fetchQuotaData(true).catch(() => {});
+          sendAccountAction({
+            type: 'autoSwitchIfDepleted',
+            reason: 'quota_error',
+            quotaError: true,
+            cascadeId: currentCid,
+            activeGroup: String(getCurrentModelLabel(activeCard) || effectiveInfo.lastModel || ''),
+            email: curEmail,
+          });
+        } catch {}
+      }
     } else if (crabState.wasRunning) {
       // Between tool calls there can be a 2-5s gap before the next plannerResponse starts.
       // Never declare done using stale info: force a fresh trajectory fetch before confirming completion.
@@ -5280,7 +5515,7 @@
           // 任务刚结束时立即强制拉取一次最新额度，确保扣减后秒级同步到宠物与账号列表
           fetchQuotaData(true)
             .then(() => {
-              if (!destroyed) syncNekoToDesktop(crabState.lastInfo, false);
+              if (!destroyed) syncNekoToDesktop(crabState.lastInfo, false, { skipQuotaFetch: true });
             })
             .catch(() => {});
         } else {
@@ -5306,10 +5541,14 @@
     }
     if (uiInfo?.isRunning && uiInfo?.isWaiting) {
       const waitCid = uiInfo.cascadeId || currentCid || '';
-      if (waitCid !== crabState.lastWaitingAlertCid || now - crabState.lastWaitingAlertAt > 45000) {
-        crabState.lastWaitingAlertCid = waitCid;
+      const waitSig = `${waitCid}:${uiInfo.isAskingQuestion ? 'ask' : 'wait'}`;
+      if (waitSig !== crabState.lastWaitingAlertCid || now - crabState.lastWaitingAlertAt > 45000) {
+        crabState.lastWaitingAlertCid = waitSig;
         crabState.lastWaitingAlertAt = now;
-        showNekoBubble(getNekoLine('waiting'), 4200);
+        const msg = uiInfo.isAskingQuestion
+          ? (isZh() ? '❓ AI 正在等你回答问题喵~ 快看看对话框！' : '❓ AI asked you a question~ Check the chat!')
+          : getNekoLine('waiting');
+        showNekoBubble(msg, 4800, { force: true });
       }
     }
     renderNekoCompactPrompt(activeCard, uiInfo);
@@ -8804,7 +9043,7 @@
       if (document.visibilityState !== 'hidden' && Date.now() - lastQuotaFetchAt > 30000) {
         fetchQuotaData(false)
           .then(() => {
-            if (!destroyed) syncNekoToDesktop(crabState.lastInfo, false);
+            if (!destroyed) syncNekoToDesktop(crabState.lastInfo, false, { skipQuotaFetch: true });
           })
           .catch(() => {});
       }
@@ -8836,7 +9075,7 @@
           lastQuotaFetchAt = 0;
           fetchQuotaData(true)
             .then(() => {
-              if (!destroyed) syncNekoToDesktop(crabState.lastInfo, true);
+              if (!destroyed) syncNekoToDesktop(crabState.lastInfo, true, { skipQuotaFetch: true });
             })
             .catch(() => {});
         }
@@ -8850,9 +9089,228 @@
       if (destroyed) return;
       fetchQuotaData(true)
         .then(() => {
-          if (!destroyed) syncNekoToDesktop(crabState.lastInfo, true);
+          if (!destroyed) syncNekoToDesktop(crabState.lastInfo, true, { skipQuotaFetch: true });
         })
         .catch(() => {});
+    },
+    collectResumableConversations() {
+      const results = [];
+      const seen = new Set();
+      try {
+        const h = ensureHooks(true);
+        const st = h?.store?.getState?.() || {};
+        const sums = st.trajectorySummaries?.summaries || st.cascadeTrajectorySummaries || {};
+        const nowMs = Date.now();
+        const nowSec = nowMs / 1000;
+        const ib = document.querySelector('[data-testid="agent-input-box"]');
+        const activeCid = resolveCascadeId(ib) || crabState.activeCascadeId || '';
+        const pushItem = (cid, title, reason, stepCount, isActivePage, lastModSec) => {
+          const clean = String(cid || '').trim();
+          if (!clean || seen.has(clean)) return;
+          seen.add(clean);
+          results.push({
+            cascadeId: clean,
+            title: String(title || '').trim(),
+            reason: String(reason || 'stopped'),
+            stepCount: Number(stepCount || 0),
+            isActivePage: Boolean(isActivePage),
+            lastModSec: Number(lastModSec || 0),
+          });
+        };
+
+        if (activeCid) {
+          const curInfo = activeTrajCache.get(activeCid)?.data || crabState.lastInfo || null;
+          const curSum = unwrapTrajSummary(sums[activeCid]);
+          const curRunning = Boolean(
+            isConversationActuallyRunning(ib || crabState.anchor, curInfo) ||
+              isSummaryEntryRunning(curSum, nowMs)
+          );
+          const curErr = Boolean(
+            curInfo?.hasError ||
+              crabState.taskDoneState === 'error' ||
+              curSum?.latestExecutorTerminationReason === 1
+          );
+          const curStopped = Boolean(
+            curInfo?.isStopped ||
+              curInfo?.awaitingNextTurn ||
+              curSum?.latestExecutorTerminationReason === 2 ||
+              curSum?.latestExecutorTerminationReason === 3 ||
+              curSum?.latestExecutorTerminationReason === 11
+          );
+          if (curRunning || curErr || curStopped) {
+            const curTitle = String(
+              (typeof curSum?.summary === 'string' && curSum.summary) ||
+                curInfo?.activeTaskTitle ||
+                document.title?.replace(/\s*-\s*Antigravity.*$/i, '') ||
+                ''
+            ).trim();
+            pushItem(
+              activeCid,
+              curTitle,
+              curRunning ? 'running' : curErr ? 'error' : 'stopped',
+              Math.max(Number(curSum?.stepCount || 0), Number(curInfo?.steps || 0)),
+              true,
+              Number(curSum?.lastModifiedTime?.seconds || Math.floor(nowSec))
+            );
+          }
+        }
+
+        const bgCandidates = [];
+        for (const [cid, rawEntry] of Object.entries(sums)) {
+          if (!cid || seen.has(cid)) continue;
+          const s = unwrapTrajSummary(rawEntry);
+          const meta = s.trajectoryMetadata || {};
+          if (meta.parentConversationId) continue;
+          if (s.killed || s.annotations?.archived) continue;
+          const lastModSec = Number(s.lastModifiedTime?.seconds || 0);
+          if (lastModSec <= 0 || nowSec - lastModSec > 900) continue;
+          const cached = activeTrajCache.get(cid)?.data || null;
+          const isRun = Boolean(isSummaryEntryRunning(s, nowMs) || (cached?.isRunning && nowSec - lastModSec <= 600));
+          const isErr = Boolean(s.latestExecutorTerminationReason === 1 || (cached?.hasError && !cached?.isRunning));
+          const isStop = Boolean(
+            nowSec - lastModSec <= 300 &&
+              (s.latestExecutorTerminationReason === 2 ||
+                s.latestExecutorTerminationReason === 3 ||
+                s.latestExecutorTerminationReason === 11 ||
+                cached?.isStopped ||
+                cached?.awaitingNextTurn)
+          );
+          if (isRun || isErr || isStop) {
+            bgCandidates.push({
+              cid,
+              title: String((typeof s.summary === 'string' && s.summary) || cached?.activeTaskTitle || '').trim(),
+              reason: isRun ? 'running' : isErr ? 'error' : 'stopped',
+              stepCount: Math.max(Number(s.stepCount || 0), Number(cached?.steps || 0)),
+              lastModSec,
+            });
+          }
+        }
+        bgCandidates.sort((a, b) => b.lastModSec - a.lastModSec);
+        for (const c of bgCandidates.slice(0, 5)) {
+          pushItem(c.cid, c.title, c.reason, c.stepCount, false, c.lastModSec);
+        }
+      } catch {}
+      return results;
+    },
+    isResumeReady() {
+      try {
+        const hash = String(location.hash || '');
+        if (/(?:^|[#&])t=/.test(hash)) return { ready: false, pending: 'auth-bootstrap' };
+        if (typeof document !== 'undefined' && document.readyState === 'loading') {
+          return { ready: false, pending: 'doc-loading' };
+        }
+        const h = ensureHooks(true);
+        if (!h || !h.svc || !h.store) return { ready: false, pending: 'hooks' };
+        const st = h.store.getState?.() || {};
+        const email = String(st?.userStatus?.email || st?.userStatus?.user?.email || '').trim().toLowerCase();
+        if (!email) return { ready: false, pending: 'user-status' };
+        const ib = document.querySelector('[data-testid="agent-input-box"]');
+        return {
+          ready: true,
+          email,
+          curCid: resolveCascadeId(ib) || '',
+          hasInputBox: Boolean(ib),
+          summaryCount: Object.keys(st?.trajectorySummaries?.summaries || {}).length,
+        };
+      } catch (err) {
+        return { ready: false, pending: String(err?.message || err) };
+      }
+    },
+    async inspectConversationForResume(targetCid) {
+      try {
+        const cleanCid = String(targetCid || '').trim();
+        if (!cleanCid) return { ok: false, reason: 'missing-cid' };
+        const h = ensureHooks(true);
+        if (!h || !h.svc) return { ok: false, reason: 'no-hooks' };
+        const st = h.store?.getState?.() || {};
+        const sums = st.trajectorySummaries?.summaries || st.cascadeTrajectorySummaries || {};
+        const sum = unwrapTrajSummary(sums[cleanCid]);
+        if (isSummaryEntryRunning(sum, Date.now())) {
+          return { ok: true, isRunning: true, needsResume: false, reason: 'already-running' };
+        }
+        const res = await resolveTrajectoryPayload(cleanCid, sum, h, { allowTempStream: true, timeoutMs: 3500 });
+        if (!res) {
+          return {
+            ok: true,
+            isRunning: false,
+            needsResume: sum?.latestExecutorTerminationReason === 1 || sum?.latestExecutorTerminationReason === 2,
+            reason: 'no-traj-summary-fallback',
+          };
+        }
+        const info = usageCore.analyzeActiveConversation(res, { cascadeId: cleanCid });
+        const needsResume = Boolean(
+          !info.isRunning &&
+            (info.hasError || info.isStopped || info.awaitingNextTurn || sum?.latestExecutorTerminationReason === 1 || sum?.latestExecutorTerminationReason === 2)
+        );
+        return {
+          ok: true,
+          isRunning: Boolean(info.isRunning),
+          hasError: Boolean(info.hasError),
+          isStopped: Boolean(info.isStopped),
+          awaitingNextTurn: Boolean(info.awaitingNextTurn),
+          steps: Number(info.totalSteps || info.steps || 0),
+          needsResume,
+        };
+      } catch (err) {
+        return { ok: false, reason: String(err?.message || err) };
+      }
+    },
+    async resumeConversation(targetCid, opts = {}) {
+      try {
+        const cleanCid = String(targetCid || '').trim();
+        if (!cleanCid) return { ok: false, reason: 'missing-cid' };
+        const hash = String(location.hash || '');
+        if (/(?:^|[#&])t=/.test(hash)) return { ok: false, pending: 'auth-bootstrap' };
+        const h = ensureHooks(true);
+        if (!h || !h.svc || !h.store) return { ok: false, pending: 'no-hooks' };
+
+        const ibNow = document.querySelector('[data-testid="agent-input-box"]');
+        let curCid = resolveCascadeId(ibNow) || '';
+        const targetPath = `/c/${cleanCid}`;
+        const onTargetUrl = location.pathname === targetPath || location.pathname.startsWith(`${targetPath}/`);
+        if (!onTargetUrl && curCid !== cleanCid) {
+          const act = this.activateConversation(cleanCid, opts.title || '', { allowRouterFallback: true });
+          if (!act?.matched) {
+            return { ok: false, pending: act?.pending || 'activate-failed' };
+          }
+          const waitUntil = Date.now() + 4500;
+          while (Date.now() < waitUntil) {
+            await new Promise((r) => setTimeout(r, 150));
+            const boxCheck = document.querySelector('[data-testid="agent-input-box"]');
+            curCid = resolveCascadeId(boxCheck) || '';
+            if (curCid === cleanCid && findAgentInputBoxSubmitProps(boxCheck)) break;
+          }
+        }
+
+        const targetBox = document.querySelector('[data-testid="agent-input-box"]');
+        const activeCidAfter = resolveCascadeId(targetBox) || '';
+        if (activeCidAfter && activeCidAfter !== cleanCid) {
+          return { ok: false, pending: 'cid-mismatch' };
+        }
+        const st = h.store.getState?.() || {};
+        const sum = unwrapTrajSummary((st.trajectorySummaries?.summaries || {})[cleanCid]);
+        if (isSummaryEntryRunning(sum, Date.now()) || isConversationActuallyRunning(targetBox, activeTrajCache.get(cleanCid)?.data || null)) {
+          return { ok: true, alreadyRunning: true };
+        }
+
+        const found = findAgentInputBoxSubmitProps(targetBox);
+        if (!found || typeof found.handleSubmit !== 'function') {
+          return { ok: false, pending: 'no-submit-handler' };
+        }
+        const promptText = String(opts.prompt || (isZh() ? '继续' : 'Continue')).trim() || '继续';
+        const items = [
+          {
+            $typeName: 'exa.codeium_common_pb.TextOrScopeItem',
+            chunk: { case: 'text', value: promptText },
+          },
+        ];
+        const submitRes = found.handleSubmit(items, [], () => {}, null);
+        if (submitRes && typeof submitRes.catch === 'function') submitRes.catch(() => {});
+        markUserSubmitted();
+        return { ok: true, submitted: true, cascadeId: cleanCid };
+      } catch (err) {
+        return { ok: false, reason: String(err?.message || err) };
+      }
     },
     refreshConfig(next) {
       if (next && typeof next === 'object') {

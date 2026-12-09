@@ -398,6 +398,8 @@ async function watch({
     const payload = {
       activeEmail: st.activeEmail || '',
       autoSwitchEnabled: st.autoSwitchEnabled !== false,
+      priorityReturnEnabled: st.priorityReturnEnabled !== false,
+      autoResumeEnabled: st.autoResumeEnabled !== false,
       autoSwitchThresholdPct: Number(st.autoSwitchThresholdPct ?? 5),
       autoSwitchCooldownSec: st.autoSwitchCooldownSec || 90,
       lastSwitchAtMs: st.lastSwitchAtMs || 0,
@@ -431,6 +433,172 @@ async function watch({
     }
   }
 
+  let resumingPending = false;
+
+  async function collectAndPersistPendingResume(targetEmail, switchReason) {
+    if (!accountVault) return;
+    try {
+      const byCid = new Map();
+      for (const entry of attached.values()) {
+        if (!entry?.session || entry.session.closed) continue;
+        try {
+          const list = await Promise.race([
+            entry.session.evaluate(
+              '(() => { try { return window.__agClaudeStyle && typeof window.__agClaudeStyle.collectResumableConversations === "function" ? window.__agClaudeStyle.collectResumableConversations() : []; } catch { return []; } })()'
+            ),
+            new Promise((r) => setTimeout(() => r([]), 900)),
+          ]);
+          if (Array.isArray(list)) {
+            for (const d of list) {
+              const cid = String(d?.cascadeId || '').trim();
+              if (!cid) continue;
+              const prev = byCid.get(cid);
+              if (!prev) {
+                byCid.set(cid, {
+                  cascadeId: cid,
+                  title: String(d.title || ''),
+                  reason: String(d.reason || 'stopped'),
+                  stepCount: Number(d.stepCount || 0),
+                  isActivePage: Boolean(d.isActivePage),
+                });
+              } else {
+                if (d.isActivePage) prev.isActivePage = true;
+                if (d.reason === 'running' || (d.reason === 'error' && prev.reason === 'stopped')) prev.reason = d.reason;
+                if (Number(d.stepCount || 0) > prev.stepCount) prev.stepCount = Number(d.stepCount || 0);
+                if (!prev.title && d.title) prev.title = String(d.title || '');
+              }
+            }
+          }
+        } catch {}
+      }
+      if (byCid.size > 0) {
+        const ordered = Array.from(byCid.values())
+          .sort((a, b) => {
+            if (a.isActivePage !== b.isActivePage) return a.isActivePage ? -1 : 1;
+            const rank = (r) => (r === 'running' ? 0 : r === 'error' ? 1 : 2);
+            const diff = rank(a.reason) - rank(b.reason);
+            return diff !== 0 ? diff : b.stepCount - a.stepCount;
+          })
+          .slice(0, 5);
+        const now = Date.now();
+        accountVault.writePendingResume({
+          createdAtMs: now,
+          expiresAtMs: now + 600000,
+          targetEmail: String(targetEmail || '').trim().toLowerCase(),
+          switchReason: String(switchReason || ''),
+          items: ordered,
+        });
+        log(`[🔁] 切号前已记录 ${ordered.length} 个中断/报错对话，切号重启后将自动恢复`);
+      } else {
+        accountVault.clearPendingResume();
+      }
+    } catch {}
+  }
+
+  async function tryResumePendingAfterSwitch() {
+    if (!accountVault || resumingPending || shuttingDown) return;
+    resumingPending = true;
+    try {
+      const plan = accountVault.readPendingResume();
+      if (!plan || !Array.isArray(plan.items) || plan.items.length === 0) return;
+      const st = accountVault.readVaultState();
+      if (st.autoResumeEnabled === false) {
+        accountVault.clearPendingResume();
+        return;
+      }
+
+      const deadline = Date.now() + 26000;
+      let readyEntries = [];
+      const entryCurCid = new Map();
+      let emailGraceUntil = 0;
+
+      while (Date.now() < deadline && !shuttingDown) {
+        if (accountSwitching) return;
+        readyEntries = [];
+        entryCurCid.clear();
+        let targetMatched = !plan.targetEmail;
+        for (const [pageId, entry] of attached.entries()) {
+          if (!entry?.session || entry.session.closed) continue;
+          try {
+            const rd = await entry.session.evaluate(
+              '(() => { try { return window.__agClaudeStyle && typeof window.__agClaudeStyle.isResumeReady === "function" ? window.__agClaudeStyle.isResumeReady() : null; } catch { return null; } })()'
+            );
+            if (rd && rd.ready) {
+              if (plan.targetEmail && String(rd.email || '').toLowerCase() === plan.targetEmail) targetMatched = true;
+              readyEntries.push(entry);
+              if (rd.curCid) entryCurCid.set(pageId, String(rd.curCid));
+            }
+          } catch {}
+        }
+        if (readyEntries.length > 0) {
+          if (targetMatched) break;
+          if (!emailGraceUntil) emailGraceUntil = Date.now() + 3000;
+          else if (Date.now() >= emailGraceUntil) break;
+        }
+        await new Promise((r) => setTimeout(r, 500));
+      }
+      if (readyEntries.length === 0) return;
+      await new Promise((r) => setTimeout(r, 900));
+
+      let resumedCount = 0;
+      for (let i = 0; i < plan.items.length && !shuttingDown; i++) {
+        if (accountSwitching) return;
+        const item = plan.items[i];
+        if (!item?.cascadeId) continue;
+        let hostEntry = readyEntries[0];
+        for (const [pid, cid] of entryCurCid.entries()) {
+          if (cid === item.cascadeId && attached.get(pid)?.session && !attached.get(pid).session.closed) {
+            hostEntry = attached.get(pid);
+            break;
+          }
+        }
+        if (!hostEntry?.session || hostEntry.session.closed) continue;
+
+        let shouldSend = true;
+        try {
+          const insp = await hostEntry.session.evaluate(
+            `(() => { try { return window.__agClaudeStyle && typeof window.__agClaudeStyle.inspectConversationForResume === 'function' ? window.__agClaudeStyle.inspectConversationForResume(${JSON.stringify(item.cascadeId)}) : null; } catch { return null; } })()`,
+            true
+          );
+          if (insp && insp.ok) {
+            if (insp.isRunning || (!insp.needsResume && (item.reason !== 'running' || (item.stepCount > 0 && insp.steps > item.stepCount)))) {
+              shouldSend = false;
+              accountVault.markPendingResumeHandled(item.cascadeId);
+            }
+          }
+        } catch {}
+        if (!shouldSend) continue;
+
+        for (let attempt = 0; attempt < 6 && !shuttingDown; attempt++) {
+          if (attempt > 0) await new Promise((r) => setTimeout(r, 750));
+          if (hostEntry.session.closed) break;
+          try {
+            const res = await hostEntry.session.evaluate(
+              `(() => { try { return window.__agClaudeStyle && typeof window.__agClaudeStyle.resumeConversation === 'function' ? window.__agClaudeStyle.resumeConversation(${JSON.stringify(item.cascadeId)}, { title: ${JSON.stringify(item.title || '')}, reason: ${JSON.stringify(item.reason || '')} }) : { ok: false, pending: 'not-injected' }; } catch (e) { return { ok: false, reason: String(e) }; } })()`,
+              true
+            );
+            if (res && res.ok) {
+              if (res.submitted) resumedCount++;
+              accountVault.markPendingResumeHandled(item.cascadeId);
+              log(`[🔁] 已自动恢复对话 ${item.cascadeId} (reason=${item.reason}, submitted=${Boolean(res.submitted)})`);
+              break;
+            }
+            if (!res?.pending) break;
+          } catch {}
+        }
+        if (i + 1 < plan.items.length) await new Promise((r) => setTimeout(r, 900));
+      }
+      accountVault.clearPendingResume();
+      if (resumedCount > 0) {
+        log(`[🔁] 账号切换后已自动恢复继续 ${resumedCount} 个对话`);
+      }
+    } catch (err) {
+      log(`[!] 切号后自动恢复对话异常: ${err.message}`);
+    } finally {
+      resumingPending = false;
+    }
+  }
+
   async function handleAccountAction(msg) {
     if (!accountVault) return;
     const type = String(msg?.type || '');
@@ -458,6 +626,16 @@ async function watch({
       } else if (type === 'setAutoSwitch') {
         const st = accountVault.readVaultState();
         st.autoSwitchEnabled = Boolean(msg?.enabled);
+        accountVault.writeVaultState(st);
+        await pushAccountsSnapshotToPages();
+      } else if (type === 'setPriorityReturn') {
+        const st = accountVault.readVaultState();
+        st.priorityReturnEnabled = Boolean(msg?.enabled);
+        accountVault.writeVaultState(st);
+        await pushAccountsSnapshotToPages();
+      } else if (type === 'setAutoResume') {
+        const st = accountVault.readVaultState();
+        st.autoResumeEnabled = Boolean(msg?.enabled);
         accountVault.writeVaultState(st);
         await pushAccountsSnapshotToPages();
       } else if (type === 'setThreshold') {
@@ -494,6 +672,7 @@ async function watch({
         if (type === 'autoSwitchIfDepleted') {
           const st = accountVault.readVaultState();
           if (st.autoSwitchEnabled === false) return;
+          const isQuotaErr = Boolean(msg?.quotaError || msg?.reason === 'quota_error');
           const nowMs = Date.now();
           const cooldownMs = Math.max(30, Number(st.autoSwitchCooldownSec || 90)) * 1000;
           if (nowMs - Number(st.lastSwitchAtMs || 0) < cooldownMs) return;
@@ -501,7 +680,10 @@ async function watch({
           lastAutoSwitchAttemptAt = nowMs;
           try { await accountVault.refreshAllAccountsQuota(); } catch {}
           const freshSt = accountVault.readVaultState();
-          const best = accountVault.pickBestFallbackAccount(freshSt, Date.now(), String(msg?.activeGroup || ''));
+          let best = accountVault.pickBestFallbackAccount(freshSt, Date.now(), String(msg?.activeGroup || ''));
+          if (!best && isQuotaErr && msg?.activeGroup) {
+            best = accountVault.pickBestFallbackAccount(freshSt, Date.now(), '');
+          }
           if (!best) {
             log('[🔑] 当前账号额度低于阈值，且暂无可用已录入备用账号');
             return;
@@ -512,10 +694,17 @@ async function watch({
         accountSwitching = true;
         accountSwitchGuardUntil = Date.now() + 25000;
         try {
+          const stBefore = accountVault.readVaultState();
+          if (stBefore.autoResumeEnabled !== false) {
+            await collectAndPersistPendingResume(targetEmail, type);
+          } else {
+            accountVault.clearPendingResume();
+          }
           const initialProc = cdpApi.detectAntigravityProcess();
           const resolvedPath =
             cdpApi.resolveRunningAntigravityPath(initialProc.pids || []) || cdpApi.findAntigravityExecutable();
           if (!resolvedPath || !fs.existsSync(resolvedPath)) {
+            accountVault.clearPendingResume();
             log('[!] 切号失败：未找到 Antigravity 可执行文件');
             return;
           }
@@ -527,6 +716,7 @@ async function watch({
             },
             launchAntigravity: async () => cdpApi.launchAntigravityWithCdp({ port: 0, appPath: resolvedPath }),
           });
+          if (!swRes.ok) accountVault.clearPendingResume();
           accountSwitchGuardUntil = Date.now() + 25000;
           log(swRes.ok ? `[✓] 已切换账号并重启 Antigravity: ${targetEmail}` : `[!] 切号失败: ${swRes.reason}`);
         } finally {
@@ -589,6 +779,9 @@ async function watch({
       hadAttachedWindow = true;
       log(`[✓] 已注入 agy-claude-style: ${shortTitle(page)} (${res.status})`);
       pushAccountsSnapshotToPages();
+      if (!accountSwitching && accountVault && accountVault.readPendingResume()) {
+        tryResumePendingAfterSwitch();
+      }
     } catch (err) {
       const entry = attached.get(page.id);
       if (entry) entry.session.close();

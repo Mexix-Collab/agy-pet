@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net.Http;
@@ -56,6 +58,7 @@ namespace AgyClaudeStyle
         public int Version = 1;
         public bool AutoSwitchEnabled = true;
         public bool PriorityReturnEnabled = true;
+        public bool AutoResumeEnabled = true;
         public int AutoSwitchThresholdPct = 5;
         public int AutoSwitchCooldownSec = 90;
         public long LastSwitchAtMs = 0;
@@ -65,11 +68,38 @@ namespace AgyClaudeStyle
         public List<AccountRecordInfo> Accounts = new List<AccountRecordInfo>();
     }
 
+    public sealed class PendingResumeItem
+    {
+        public string CascadeId = "";
+        public string Title = "";
+        public string Reason = "";
+        public int StepCount = 0;
+        public bool IsActivePage = false;
+        public bool Resumed = false;
+    }
+
+    public sealed class PendingResumeState
+    {
+        public long CreatedAtMs = 0;
+        public long ExpiresAtMs = 0;
+        public string TargetEmail = "";
+        public string SwitchReason = "";
+        public List<PendingResumeItem> Items = new List<PendingResumeItem>();
+    }
+
     public sealed class AccountSwitchResult
     {
         public bool Ok = false;
         public string Reason = "";
         public string ActiveEmail = "";
+    }
+
+    public sealed class QuotaRefreshSummary
+    {
+        public int Refreshed = 0;
+        public int Eligible = 0;
+        public int Failed = 0;
+        public bool UsedOAuthDiscovery = false;
     }
 
     public static class AccountVaultHelper
@@ -788,6 +818,10 @@ namespace AgyClaudeStyle
                 {
                     st.PriorityReturnEnabled = (bool)root["priorityReturnEnabled"];
                 }
+                if (root.ContainsKey("autoResumeEnabled") && root["autoResumeEnabled"] is bool)
+                {
+                    st.AutoResumeEnabled = (bool)root["autoResumeEnabled"];
+                }
                 st.AutoSwitchThresholdPct = (int)ToLong(root.ContainsKey("autoSwitchThresholdPct") ? root["autoSwitchThresholdPct"] : null, 5);
                 if (st.AutoSwitchThresholdPct < 0) st.AutoSwitchThresholdPct = 0;
                 if (st.AutoSwitchThresholdPct > 50) st.AutoSwitchThresholdPct = 50;
@@ -871,6 +905,7 @@ namespace AgyClaudeStyle
             root["version"] = st.Version > 0 ? st.Version : 1;
             root["autoSwitchEnabled"] = st.AutoSwitchEnabled;
             root["priorityReturnEnabled"] = st.PriorityReturnEnabled;
+            root["autoResumeEnabled"] = st.AutoResumeEnabled;
             root["autoSwitchThresholdPct"] = st.AutoSwitchThresholdPct;
             root["autoSwitchCooldownSec"] = st.AutoSwitchCooldownSec > 0 ? st.AutoSwitchCooldownSec : 90;
             root["lastSwitchAtMs"] = st.LastSwitchAtMs;
@@ -2093,7 +2128,383 @@ namespace AgyClaudeStyle
             catch { }
         }
 
+        private sealed class CachedOAuthAccessToken
+        {
+            public string AccessToken = "";
+            public long ExpirySec = 0;
+        }
+
+        private sealed class OAuthClientPair
+        {
+            public string ClientId = "";
+            public string ClientSecret = "";
+            public OAuthClientPair(string cid, string csec) { ClientId = cid; ClientSecret = csec; }
+        }
+
+        private const string AidevQuotaUserAgent = "antigravity/2.39.0 (aidev_client; os_type=windows; arch=amd64; cl=1003475615)";
+        private static readonly ConcurrentDictionary<string, CachedOAuthAccessToken> OAuthTokenCache = new ConcurrentDictionary<string, CachedOAuthAccessToken>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object OAuthDiscoverLock = new object();
+        private static List<OAuthClientPair> _discoveredPairsCache = null;
+
+        private static long ParseIsoResetMs(object rawVal)
+        {
+            if (rawVal == null) return 0;
+            try
+            {
+                DateTime dt;
+                if (DateTime.TryParse(Convert.ToString(rawVal), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out dt))
+                {
+                    DateTime epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                    return (long)(dt.ToUniversalTime() - epoch).TotalMilliseconds;
+                }
+            }
+            catch { }
+            return 0;
+        }
+
+        private static string ResolveQuotaHttpUserAgent()
+        {
+            return AidevQuotaUserAgent;
+        }
+
+        private static List<string> GetAntigravityBinaryCandidates()
+        {
+            List<string> files = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Action<string> addFile = delegate(string p)
+            {
+                if (string.IsNullOrEmpty(p)) return;
+                try
+                {
+                    string full = Path.GetFullPath(p);
+                    if (seen.Add(full) && File.Exists(full)) files.Add(full);
+                }
+                catch { }
+            };
+
+            string envBin = Environment.GetEnvironmentVariable("AGY_PET_ANTIGRAVITY_EXE");
+            if (!string.IsNullOrEmpty(envBin))
+            {
+                addFile(envBin);
+                string envDir = Path.GetDirectoryName(envBin);
+                if (!string.IsNullOrEmpty(envDir))
+                {
+                    addFile(Path.Combine(envDir, "resources", "bin", "language_server.exe"));
+                    addFile(Path.Combine(envDir, "resources", "app.asar"));
+                }
+            }
+
+            try
+            {
+                Process[] procs = Process.GetProcessesByName("Antigravity");
+                for (int i = 0; i < procs.Length; i++)
+                {
+                    try
+                    {
+                        string exe = procs[i].MainModule != null ? procs[i].MainModule.FileName : "";
+                        if (!string.IsNullOrEmpty(exe))
+                        {
+                            string baseDir = Path.GetDirectoryName(exe);
+                            if (!string.IsNullOrEmpty(baseDir))
+                            {
+                                addFile(Path.Combine(baseDir, "resources", "bin", "language_server.exe"));
+                                addFile(Path.Combine(baseDir, "resources", "app.asar"));
+                            }
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        try { procs[i].Dispose(); } catch { }
+                    }
+                }
+            }
+            catch { }
+
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrEmpty(localApp))
+            {
+                addFile(Path.Combine(localApp, "Programs", "antigravity", "resources", "bin", "language_server.exe"));
+                addFile(Path.Combine(localApp, "Programs", "Antigravity", "resources", "bin", "language_server.exe"));
+                addFile(Path.Combine(localApp, "Programs", "antigravity", "resources", "app.asar"));
+                addFile(Path.Combine(localApp, "Cockpit Tools", "cockpit-tools.exe"));
+            }
+            return files;
+        }
+
+        private static List<OAuthClientPair> ScanOAuthPairsFromFile(string filePath)
+        {
+            List<string> cids = new List<string>();
+            List<string> secs = new List<string>();
+            HashSet<string> cidSeen = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> secSeen = new HashSet<string>(StringComparer.Ordinal);
+            Regex cidRx = new Regex(@"\d{6,20}-[a-z0-9]{10,64}\.apps\.googleusercontent\.com", RegexOptions.Compiled);
+            Regex secRx = new Regex(@"GOCSPX-[A-Za-z0-9_-]{28}", RegexOptions.Compiled);
+
+            try
+            {
+                const int chunkSize = 4 * 1024 * 1024;
+                const int overlap = 512;
+                byte[] buf = new byte[chunkSize + overlap];
+                Encoding latin1 = Encoding.GetEncoding(28591);
+                using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    int carry = 0;
+                    while (true)
+                    {
+                        int read = fs.Read(buf, carry, chunkSize);
+                        if (read <= 0) break;
+                        int total = carry + read;
+                        string text = latin1.GetString(buf, 0, total);
+                        MatchCollection mc = cidRx.Matches(text);
+                        for (int i = 0; i < mc.Count; i++)
+                        {
+                            string v = mc[i].Value;
+                            if (cidSeen.Add(v)) cids.Add(v);
+                        }
+                        MatchCollection ms = secRx.Matches(text);
+                        for (int i = 0; i < ms.Count; i++)
+                        {
+                            string v = ms[i].Value;
+                            if (secSeen.Add(v)) secs.Add(v);
+                        }
+                        if (read < chunkSize) break;
+                        carry = Math.Min(overlap, total);
+                        Buffer.BlockCopy(buf, total - carry, buf, 0, carry);
+                    }
+                }
+            }
+            catch { }
+
+            cids.Sort(delegate(string a, string b)
+            {
+                bool aPref = a.StartsWith("107100606059", StringComparison.Ordinal);
+                bool bPref = b.StartsWith("107100606059", StringComparison.Ordinal);
+                if (aPref == bPref) return 0;
+                return aPref ? -1 : 1;
+            });
+
+            List<OAuthClientPair> pairs = new List<OAuthClientPair>();
+            for (int i = 0; i < cids.Count; i++)
+            {
+                for (int j = 0; j < secs.Count; j++)
+                {
+                    pairs.Add(new OAuthClientPair(cids[i], secs[j]));
+                }
+            }
+            return pairs;
+        }
+
+        private static List<OAuthClientPair> ResolveOAuthCandidatePairs(AccountVaultState st, bool forceRescan)
+        {
+            List<OAuthClientPair> list = new List<OAuthClientPair>();
+            if (!forceRescan)
+            {
+                string cid = (st != null && !string.IsNullOrEmpty(st.OAuthClientId)) ? st.OAuthClientId.Trim() : (Environment.GetEnvironmentVariable("AGY_PET_OAUTH_CLIENT_ID") ?? "").Trim();
+                string csec = (st != null && !string.IsNullOrEmpty(st.OAuthClientSecret)) ? st.OAuthClientSecret.Trim() : (Environment.GetEnvironmentVariable("AGY_PET_OAUTH_CLIENT_SECRET") ?? "").Trim();
+                if (!string.IsNullOrEmpty(cid) && !string.IsNullOrEmpty(csec))
+                {
+                    list.Add(new OAuthClientPair(cid, csec));
+                    return list;
+                }
+            }
+
+            lock (OAuthDiscoverLock)
+            {
+                if (!forceRescan && _discoveredPairsCache != null && _discoveredPairsCache.Count > 0)
+                {
+                    return new List<OAuthClientPair>(_discoveredPairsCache);
+                }
+                List<OAuthClientPair> found = new List<OAuthClientPair>();
+                HashSet<string> dedup = new HashSet<string>(StringComparer.Ordinal);
+                List<string> candidates = GetAntigravityBinaryCandidates();
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    List<OAuthClientPair> pList = ScanOAuthPairsFromFile(candidates[i]);
+                    for (int j = 0; j < pList.Count; j++)
+                    {
+                        string key = pList[j].ClientId + "|" + pList[j].ClientSecret;
+                        if (dedup.Add(key)) found.Add(pList[j]);
+                    }
+                    if (found.Count > 0) break;
+                }
+                if (found.Count > 0) _discoveredPairsCache = found;
+                return new List<OAuthClientPair>(found);
+            }
+        }
+
+        private static async Task<CachedOAuthAccessToken> ExchangeRefreshTokenAsync(string refreshToken, string cid, string csec, long nowSec)
+        {
+            try
+            {
+                FormUrlEncodedContent form = new FormUrlEncodedContent(new KeyValuePair<string, string>[]
+                {
+                    new KeyValuePair<string, string>("client_id", cid),
+                    new KeyValuePair<string, string>("client_secret", csec),
+                    new KeyValuePair<string, string>("refresh_token", refreshToken),
+                    new KeyValuePair<string, string>("grant_type", "refresh_token")
+                });
+                HttpResponseMessage tokRes = await SharedHttp.PostAsync("https://oauth2.googleapis.com/token", form).ConfigureAwait(false);
+                string tokJson = await tokRes.Content.ReadAsStringAsync().ConfigureAwait(false);
+                if (tokRes.IsSuccessStatusCode)
+                {
+                    Dictionary<string, object> tokObj = MiniJson.ParseObject(tokJson);
+                    if (tokObj.ContainsKey("access_token") && tokObj["access_token"] != null)
+                    {
+                        string tok = Convert.ToString(tokObj["access_token"]).Trim();
+                        long expIn = tokObj.ContainsKey("expires_in") ? ToLong(tokObj["expires_in"], 3599) : 3599;
+                        if (!string.IsNullOrEmpty(tok))
+                        {
+                            CachedOAuthAccessToken res = new CachedOAuthAccessToken();
+                            res.AccessToken = tok;
+                            res.ExpirySec = nowSec + Math.Max(300L, expIn);
+                            return res;
+                        }
+                    }
+                }
+                else if (tokJson.IndexOf("invalid_client", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    tokJson.IndexOf("unauthorized_client", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return new CachedOAuthAccessToken { AccessToken = "__INVALID_CLIENT__" };
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static bool ParseQuotaSummaryResponse(string body, AccountRecordInfo acc, long nowMs, out AccountQuotaInfo quota)
+        {
+            quota = null;
+            if (string.IsNullOrEmpty(body)) return false;
+            Dictionary<string, object> data = MiniJson.ParseObject(body);
+            List<object> rawGroups = data.ContainsKey("groups") ? data["groups"] as List<object> : null;
+            if (rawGroups == null || rawGroups.Count == 0) return false;
+
+            AccountQuotaInfo q = new AccountQuotaInfo();
+            q.UpdatedAtMs = nowMs;
+            q.Source = "oauth";
+
+            double? gem5h = null; long gem5hR = 0;
+            double? gemW = null; long gemWR = 0;
+            double? cl5h = null; long cl5hR = 0;
+            double? clW = null; long clWR = 0;
+
+            for (int gi = 0; gi < rawGroups.Count; gi++)
+            {
+                Dictionary<string, object> gObj = rawGroups[gi] as Dictionary<string, object>;
+                if (gObj == null) continue;
+                string gName = gObj.ContainsKey("displayName") && gObj["displayName"] != null
+                    ? Convert.ToString(gObj["displayName"]).Trim()
+                    : (gObj.ContainsKey("name") && gObj["name"] != null ? Convert.ToString(gObj["name"]).Trim() : "");
+                List<object> buckets = gObj.ContainsKey("buckets") ? gObj["buckets"] as List<object> : null;
+                if (buckets == null || buckets.Count == 0) continue;
+
+                double? b5 = null; long b5R = 0;
+                double? bW = null; long bWR = 0;
+                for (int bi = 0; bi < buckets.Count; bi++)
+                {
+                    Dictionary<string, object> bObj = buckets[bi] as Dictionary<string, object>;
+                    if (bObj == null) continue;
+                    string win = bObj.ContainsKey("window") && bObj["window"] != null ? Convert.ToString(bObj["window"]).Trim().ToLowerInvariant() : "";
+                    string bid = bObj.ContainsKey("bucketId") && bObj["bucketId"] != null ? Convert.ToString(bObj["bucketId"]).Trim().ToLowerInvariant() : "";
+                    double? rf = bObj.ContainsKey("remainingFraction") ? ToNullableDouble(bObj["remainingFraction"]) : null;
+                    if (!rf.HasValue) continue;
+                    double pct = Math.Max(0.0, Math.Min(100.0, rf.Value * 100.0));
+                    long rMs = ParseIsoResetMs(bObj.ContainsKey("resetTime") ? bObj["resetTime"] : null);
+
+                    if (win == "5h" || bid.IndexOf("5h", StringComparison.Ordinal) >= 0)
+                    {
+                        b5 = pct;
+                        b5R = rMs;
+                    }
+                    else if (win == "weekly" || bid.IndexOf("weekly", StringComparison.Ordinal) >= 0)
+                    {
+                        bW = pct;
+                        bWR = rMs;
+                    }
+                }
+
+                if (!b5.HasValue && !bW.HasValue) continue;
+                AccountQuotaGroupInfo grp = new AccountQuotaGroupInfo();
+                grp.Name = !string.IsNullOrEmpty(gName) ? gName : "Model Group";
+                grp.B5hPct = b5;
+                grp.B5hResetAtMs = b5R;
+                grp.BWeekPct = bW;
+                grp.BWeekResetAtMs = bWR;
+                grp.EffectivePct = b5.HasValue ? b5.Value : (bW.HasValue ? bW.Value : 0.0);
+                q.Groups.Add(grp);
+
+                string gLow = grp.Name.ToLowerInvariant();
+                if (gLow.IndexOf("gemini", StringComparison.Ordinal) >= 0)
+                {
+                    if (b5.HasValue) { gem5h = b5; gem5hR = b5R; }
+                    if (bW.HasValue) { gemW = bW; gemWR = bWR; }
+                }
+                else if (gLow.IndexOf("claude", StringComparison.Ordinal) >= 0 || gLow.IndexOf("gpt", StringComparison.Ordinal) >= 0 || gLow.IndexOf("3p", StringComparison.Ordinal) >= 0)
+                {
+                    if (b5.HasValue) { cl5h = b5; cl5hR = b5R; }
+                    if (bW.HasValue) { clW = bW; clWR = bWR; }
+                }
+            }
+
+            if (q.Groups.Count == 0) return false;
+            double? pri5h = gem5h.HasValue ? gem5h : cl5h;
+            long pri5hR = gem5h.HasValue ? gem5hR : cl5hR;
+            double? priW = gemW.HasValue ? gemW : clW;
+            long priWR = gemW.HasValue ? gemWR : clWR;
+            q.FiveHourPct = pri5h.HasValue ? (double?)(Math.Round(pri5h.Value * 10.0) / 10.0) : null;
+            q.FiveHourResetAtMs = pri5hR;
+            q.WeeklyPct = priW.HasValue ? (double?)(Math.Round(priW.Value * 10.0) / 10.0) : null;
+            q.WeeklyResetAtMs = priWR;
+            if (acc != null && acc.Quota != null)
+            {
+                q.AvailableCredits = acc.Quota.AvailableCredits;
+            }
+            quota = q;
+            return true;
+        }
+
+        private static bool HasAnyQuotaStaleOrResetDue(AccountVaultState st, long nowMs, long staleThresholdMs)
+        {
+            if (st == null || st.Accounts == null) return false;
+            for (int i = 0; i < st.Accounts.Count; i++)
+            {
+                AccountRecordInfo acc = st.Accounts[i];
+                if (acc == null || !acc.HasSnapshot || string.IsNullOrEmpty(acc.SnapshotFile)) continue;
+                if (acc.Quota == null || acc.Quota.UpdatedAtMs <= 0) return true;
+                long updated = acc.Quota.UpdatedAtMs;
+                if (staleThresholdMs > 0 && (nowMs - updated) >= staleThresholdMs) return true;
+                if (acc.Quota.FiveHourResetAtMs > 0 && nowMs >= acc.Quota.FiveHourResetAtMs && updated < acc.Quota.FiveHourResetAtMs)
+                    return true;
+                if (acc.Quota.WeeklyResetAtMs > 0 && nowMs >= acc.Quota.WeeklyResetAtMs && updated < acc.Quota.WeeklyResetAtMs)
+                    return true;
+                if (acc.Quota.Groups != null)
+                {
+                    for (int gi = 0; gi < acc.Quota.Groups.Count; gi++)
+                    {
+                        AccountQuotaGroupInfo g = acc.Quota.Groups[gi];
+                        if (g == null) continue;
+                        if (g.B5hResetAtMs > 0 && nowMs >= g.B5hResetAtMs && updated < g.B5hResetAtMs) return true;
+                        if (g.BWeekResetAtMs > 0 && nowMs >= g.BWeekResetAtMs && updated < g.BWeekResetAtMs) return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        public static bool ShouldRefreshOnWakeOrMenu(long nowMs)
+        {
+            AccountVaultState st = ReadVaultState();
+            return HasAnyQuotaStaleOrResetDue(st, nowMs, 120000L);
+        }
+
         public static async Task<int> RefreshAllAccountsQuotaAsync()
+        {
+            QuotaRefreshSummary sum = await RefreshAllAccountsQuotaDetailedAsync(false).ConfigureAwait(false);
+            return sum.Refreshed;
+        }
+
+        public static async Task<QuotaRefreshSummary> RefreshAllAccountsQuotaDetailedAsync(bool forceAll)
         {
             SyncFromCockpitLocal();
             AccountVaultState st = ReadVaultState();
@@ -2103,208 +2514,339 @@ namespace AgyClaudeStyle
                 : (st.ActiveEmail ?? "");
             long nowMs = NowMs();
             long nowSec = nowMs / 1000L;
-            int refreshed = 0;
+            QuotaRefreshSummary summary = new QuotaRefreshSummary();
             string vaultDir = GetVaultDir();
-            Dictionary<string, AccountQuotaInfo> oauthUpdates = new Dictionary<string, AccountQuotaInfo>(StringComparer.OrdinalIgnoreCase);
 
+            bool hadStoredClient = !string.IsNullOrEmpty(st.OAuthClientId) && !string.IsNullOrEmpty(st.OAuthClientSecret);
+            List<OAuthClientPair> clientPairs = ResolveOAuthCandidatePairs(st, false);
+            if (!hadStoredClient && clientPairs.Count > 0) summary.UsedOAuthDiscovery = true;
+
+            ConcurrentDictionary<string, AccountQuotaInfo> oauthUpdates = new ConcurrentDictionary<string, AccountQuotaInfo>(StringComparer.OrdinalIgnoreCase);
+            string verifiedCid = "";
+            string verifiedSec = "";
+            object pairWinnerLock = new object();
+
+            List<AccountRecordInfo> targets = new List<AccountRecordInfo>();
             for (int i = 0; i < st.Accounts.Count; i++)
             {
                 AccountRecordInfo acc = st.Accounts[i];
-                if (!acc.HasSnapshot || string.IsNullOrEmpty(acc.SnapshotFile)) continue;
-                // 当前活跃号已由前端 retrieveUserQuotaSummary 实测含完整周额度，避免被缺周额度的 OAuth fetchAvailableModels 覆盖导致双宠不一致
-                if (string.Equals(acc.Email, effectiveActive, StringComparison.OrdinalIgnoreCase) &&
-                    acc.Quota != null && string.Equals(acc.Quota.Source, "live", StringComparison.OrdinalIgnoreCase) &&
-                    (nowMs - acc.Quota.UpdatedAtMs) < 600000L)
-                {
-                    continue;
-                }
-                string snapPath = Path.Combine(vaultDir, acc.SnapshotFile);
-                if (!File.Exists(snapPath)) continue;
-                try
-                {
-                    Dictionary<string, object> snap = MiniJson.ParseObject(File.ReadAllText(snapPath, Encoding.UTF8));
-                    Dictionary<string, object> items = snap.ContainsKey("items") ? snap["items"] as Dictionary<string, object> : null;
-                    if (items == null) continue;
-                    string oauthB64 = items.ContainsKey("antigravityUnifiedStateSync.oauthToken")
-                        ? Convert.ToString(items["antigravityUnifiedStateSync.oauthToken"]) : "";
-                    string accessToken;
-                    string refreshToken;
-                    long expirySec;
-                    DecodeOAuthBundle(oauthB64, out accessToken, out refreshToken, out expirySec);
-
-                    if (string.IsNullOrEmpty(accessToken))
-                    {
-                        string authRaw = items.ContainsKey("antigravityAuthStatus") ? Convert.ToString(items["antigravityAuthStatus"]) : "";
-                        string em, nm, ak;
-                        if (TryParseAuthStatus(authRaw, out em, out nm, out ak)) accessToken = ak;
-                    }
-                    if (string.IsNullOrEmpty(accessToken) || string.IsNullOrEmpty(refreshToken))
-                    {
-                        string wb = snap.ContainsKey("winCredBlobB64") && snap["winCredBlobB64"] != null ? Convert.ToString(snap["winCredBlobB64"]) : "";
-                        string ce, ca, cr;
-                        long cx;
-                        if (TryParseWinCredEmailAndTokens(wb, out ce, out ca, out cr, out cx))
-                        {
-                            if (string.IsNullOrEmpty(accessToken)) accessToken = ca;
-                            if (string.IsNullOrEmpty(refreshToken)) refreshToken = cr;
-                            if (expirySec <= 0 && cx > 0) expirySec = cx;
-                        }
-                    }
-
-                    string cid = !string.IsNullOrEmpty(st.OAuthClientId) ? st.OAuthClientId : Environment.GetEnvironmentVariable("AGY_PET_OAUTH_CLIENT_ID");
-                    string csec = !string.IsNullOrEmpty(st.OAuthClientSecret) ? st.OAuthClientSecret : Environment.GetEnvironmentVariable("AGY_PET_OAUTH_CLIENT_SECRET");
-                    if ((string.IsNullOrEmpty(accessToken) || (expirySec > 0 && expirySec <= nowSec + 60)) &&
-                        !string.IsNullOrEmpty(refreshToken) && !string.IsNullOrEmpty(cid) && !string.IsNullOrEmpty(csec))
-                    {
-                        FormUrlEncodedContent form = new FormUrlEncodedContent(new KeyValuePair<string, string>[]
-                        {
-                            new KeyValuePair<string, string>("client_id", cid),
-                            new KeyValuePair<string, string>("client_secret", csec),
-                            new KeyValuePair<string, string>("refresh_token", refreshToken),
-                            new KeyValuePair<string, string>("grant_type", "refresh_token")
-                        });
-                        HttpResponseMessage tokRes = await SharedHttp.PostAsync("https://oauth2.googleapis.com/token", form).ConfigureAwait(false);
-                        if (tokRes.IsSuccessStatusCode)
-                        {
-                            string tokJson = await tokRes.Content.ReadAsStringAsync().ConfigureAwait(false);
-                            Dictionary<string, object> tokObj = MiniJson.ParseObject(tokJson);
-                            if (tokObj.ContainsKey("access_token") && tokObj["access_token"] != null)
-                            {
-                                accessToken = Convert.ToString(tokObj["access_token"]);
-                            }
-                        }
-                    }
-
-                    if (string.IsNullOrEmpty(accessToken)) continue;
-                    using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels"))
-                    {
-                        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-                        req.Headers.TryAddWithoutValidation("User-Agent", "antigravity/1.16.5");
-                        req.Content = new StringContent("{}", Encoding.UTF8, "application/json");
-                        HttpResponseMessage res = await SharedHttp.SendAsync(req).ConfigureAwait(false);
-                        if (!res.IsSuccessStatusCode) continue;
-                        string body = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
-                        Dictionary<string, object> data = MiniJson.ParseObject(body);
-                        Dictionary<string, object> models = data.ContainsKey("models") ? data["models"] as Dictionary<string, object> : null;
-                        if (models == null || models.Count == 0) continue;
-
-                        AccountQuotaInfo q = new AccountQuotaInfo();
-                        q.UpdatedAtMs = nowMs;
-                        q.Source = "oauth";
-                        double? gemMin = null; long gemRst = 0;
-                        double? clMin = null; long clRst = 0;
-                        double minPct = 100.0;
-                        long earliestReset = 0;
-                        int matchedModels = 0;
-                        foreach (KeyValuePair<string, object> mkv in models)
-                        {
-                            Dictionary<string, object> mo = mkv.Value as Dictionary<string, object>;
-                            if (mo == null) continue;
-                            Dictionary<string, object> qi = mo.ContainsKey("quotaInfo") ? mo["quotaInfo"] as Dictionary<string, object> : null;
-                            if (qi == null || !qi.ContainsKey("remainingFraction")) continue;
-                            double? rf = ToNullableDouble(qi["remainingFraction"]);
-                            if (!rf.HasValue) continue;
-                            double pct = Math.Max(0.0, Math.Min(100.0, Math.Round(rf.Value * 1000.0) / 10.0));
-                            long rMs = 0;
-                            if (qi.ContainsKey("resetTime") && qi["resetTime"] != null)
-                            {
-                                DateTime dt;
-                                if (DateTime.TryParse(Convert.ToString(qi["resetTime"]), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal, out dt))
-                                {
-                                    DateTime epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-                                    rMs = (long)(dt.ToUniversalTime() - epoch).TotalMilliseconds;
-                                }
-                            }
-                            matchedModels++;
-                            if (pct < minPct) minPct = pct;
-                            if (rMs > 0 && (earliestReset == 0 || rMs < earliestReset)) earliestReset = rMs;
-                            string mLabel = (mo.ContainsKey("displayName") && mo["displayName"] != null ? Convert.ToString(mo["displayName"]) : mkv.Key).ToLowerInvariant();
-                            string mKeyLow = (mkv.Key ?? "").ToLowerInvariant();
-                            if (mLabel.IndexOf("gemini", StringComparison.Ordinal) >= 0 || mKeyLow.IndexOf("gemini", StringComparison.Ordinal) >= 0)
-                            {
-                                if (!gemMin.HasValue || pct < gemMin.Value) { gemMin = pct; gemRst = rMs; }
-                            }
-                            else if (mLabel.IndexOf("claude", StringComparison.Ordinal) >= 0 || mLabel.IndexOf("gpt", StringComparison.Ordinal) >= 0 ||
-                                mKeyLow.IndexOf("claude", StringComparison.Ordinal) >= 0 || mKeyLow.IndexOf("gpt", StringComparison.Ordinal) >= 0)
-                            {
-                                if (!clMin.HasValue || pct < clMin.Value) { clMin = pct; clRst = rMs; }
-                            }
-                        }
-                        if (matchedModels > 0)
-                        {
-                            double? prevGemW = null; long prevGemWR = 0;
-                            double? prevClW = null; long prevClWR = 0;
-                            if (acc.Quota != null && acc.Quota.Groups != null)
-                            {
-                                for (int gi = 0; gi < acc.Quota.Groups.Count; gi++)
-                                {
-                                    AccountQuotaGroupInfo og = acc.Quota.Groups[gi];
-                                    if (og == null) continue;
-                                    string on = (og.Name ?? "").ToLowerInvariant();
-                                    if (on.IndexOf("gemini", StringComparison.Ordinal) >= 0) { prevGemW = og.BWeekPct; prevGemWR = og.BWeekResetAtMs; }
-                                    else if (on.IndexOf("claude", StringComparison.Ordinal) >= 0 || on.IndexOf("gpt", StringComparison.Ordinal) >= 0) { prevClW = og.BWeekPct; prevClWR = og.BWeekResetAtMs; }
-                                }
-                            }
-                            if (gemMin.HasValue || prevGemW.HasValue)
-                            {
-                                AccountQuotaGroupInfo gg = new AccountQuotaGroupInfo();
-                                gg.Name = "Gemini Models";
-                                gg.B5hPct = gemMin;
-                                gg.B5hResetAtMs = gemRst;
-                                gg.BWeekPct = prevGemW;
-                                gg.BWeekResetAtMs = prevGemWR;
-                                gg.EffectivePct = gemMin.HasValue ? gemMin.Value : (prevGemW.HasValue ? prevGemW.Value : 0);
-                                q.Groups.Add(gg);
-                            }
-                            if (clMin.HasValue || prevClW.HasValue)
-                            {
-                                AccountQuotaGroupInfo cg = new AccountQuotaGroupInfo();
-                                cg.Name = "Claude and GPT models";
-                                cg.B5hPct = clMin;
-                                cg.B5hResetAtMs = clRst;
-                                cg.BWeekPct = prevClW;
-                                cg.BWeekResetAtMs = prevClWR;
-                                cg.EffectivePct = clMin.HasValue ? clMin.Value : (prevClW.HasValue ? prevClW.Value : 0);
-                                q.Groups.Add(cg);
-                            }
-                            q.FiveHourPct = gemMin.HasValue ? gemMin.Value : (clMin.HasValue ? clMin.Value : minPct);
-                            q.FiveHourResetAtMs = gemMin.HasValue ? gemRst : (clMin.HasValue ? clRst : earliestReset);
-                            if (acc.Quota != null)
-                            {
-                                q.WeeklyPct = acc.Quota.WeeklyPct;
-                                q.WeeklyResetAtMs = acc.Quota.WeeklyResetAtMs;
-                                q.AvailableCredits = acc.Quota.AvailableCredits;
-                            }
-                            oauthUpdates[acc.Email] = q;
-                            refreshed++;
-                        }
-                    }
-                }
-                catch { }
+                if (acc == null || !acc.HasSnapshot || string.IsNullOrEmpty(acc.SnapshotFile)) continue;
+                bool isActive = string.Equals(acc.Email, effectiveActive, StringComparison.OrdinalIgnoreCase);
+                long liveWindowMs = forceAll ? 15000L : 60000L;
+                bool activeFreshLive = isActive &&
+                    acc.Quota != null &&
+                    string.Equals(acc.Quota.Source, "live", StringComparison.OrdinalIgnoreCase) &&
+                    (nowMs - acc.Quota.UpdatedAtMs) < liveWindowMs &&
+                    !(acc.Quota.FiveHourResetAtMs > 0 && nowMs >= acc.Quota.FiveHourResetAtMs && acc.Quota.UpdatedAtMs < acc.Quota.FiveHourResetAtMs);
+                if (activeFreshLive) continue;
+                targets.Add(acc);
             }
-            if (oauthUpdates.Count > 0)
+            summary.Eligible = targets.Count;
+            if (targets.Count == 0) return summary;
+
+            SemaphoreSlim gate = new SemaphoreSlim(4, 4);
+            List<Task> tasks = new List<Task>();
+            for (int ti = 0; ti < targets.Count; ti++)
+            {
+                AccountRecordInfo acc = targets[ti];
+                tasks.Add(Task.Run(async delegate()
+                {
+                    await gate.WaitAsync().ConfigureAwait(false);
+                    try
+                    {
+                        string snapPath = Path.Combine(vaultDir, acc.SnapshotFile);
+                        if (!File.Exists(snapPath)) return;
+                        Dictionary<string, object> snap = MiniJson.ParseObject(File.ReadAllText(snapPath, Encoding.UTF8));
+                        Dictionary<string, object> items = snap.ContainsKey("items") ? snap["items"] as Dictionary<string, object> : null;
+                        if (items == null) return;
+
+                        string oauthB64 = items.ContainsKey("antigravityUnifiedStateSync.oauthToken")
+                            ? Convert.ToString(items["antigravityUnifiedStateSync.oauthToken"]) : "";
+                        string accessToken;
+                        string refreshToken;
+                        long expirySec;
+                        DecodeOAuthBundle(oauthB64, out accessToken, out refreshToken, out expirySec);
+
+                        if (string.IsNullOrEmpty(accessToken))
+                        {
+                            string authRaw = items.ContainsKey("antigravityAuthStatus") ? Convert.ToString(items["antigravityAuthStatus"]) : "";
+                            string em, nm, ak;
+                            if (TryParseAuthStatus(authRaw, out em, out nm, out ak)) accessToken = ak;
+                        }
+                        if (string.IsNullOrEmpty(accessToken) || string.IsNullOrEmpty(refreshToken))
+                        {
+                            string wb = snap.ContainsKey("winCredBlobB64") && snap["winCredBlobB64"] != null ? Convert.ToString(snap["winCredBlobB64"]) : "";
+                            string ce, ca, cr;
+                            long cx;
+                            if (TryParseWinCredEmailAndTokens(wb, out ce, out ca, out cr, out cx))
+                            {
+                                if (string.IsNullOrEmpty(accessToken)) accessToken = ca;
+                                if (string.IsNullOrEmpty(refreshToken)) refreshToken = cr;
+                                if (expirySec <= 0 && cx > 0) expirySec = cx;
+                            }
+                        }
+
+                        CachedOAuthAccessToken cachedTok;
+                        if (!string.IsNullOrEmpty(acc.Email) && OAuthTokenCache.TryGetValue(acc.Email, out cachedTok) &&
+                            cachedTok != null && !string.IsNullOrEmpty(cachedTok.AccessToken) && cachedTok.ExpirySec > nowSec + 90)
+                        {
+                            accessToken = cachedTok.AccessToken;
+                            expirySec = cachedTok.ExpirySec;
+                        }
+
+                        Func<bool, Task<string>> ensureFreshTokenAsync = async delegate(bool forceRefresh)
+                        {
+                            if (!forceRefresh && !string.IsNullOrEmpty(accessToken) && !(expirySec > 0 && expirySec <= nowSec + 90))
+                            {
+                                return accessToken;
+                            }
+                            if (string.IsNullOrEmpty(refreshToken)) return accessToken;
+
+                            List<OAuthClientPair> pairs = clientPairs;
+                            string winC; string winS;
+                            lock (pairWinnerLock) { winC = verifiedCid; winS = verifiedSec; }
+                            if (!string.IsNullOrEmpty(winC) && !string.IsNullOrEmpty(winS))
+                            {
+                                pairs = new List<OAuthClientPair>(1);
+                                pairs.Add(new OAuthClientPair(winC, winS));
+                            }
+
+                            bool sawInvalidClient = false;
+                            for (int pi = 0; pi < pairs.Count; pi++)
+                            {
+                                CachedOAuthAccessToken ex = await ExchangeRefreshTokenAsync(refreshToken, pairs[pi].ClientId, pairs[pi].ClientSecret, nowSec).ConfigureAwait(false);
+                                if (ex != null && ex.AccessToken == "__INVALID_CLIENT__")
+                                {
+                                    sawInvalidClient = true;
+                                    continue;
+                                }
+                                if (ex != null && !string.IsNullOrEmpty(ex.AccessToken))
+                                {
+                                    accessToken = ex.AccessToken;
+                                    expirySec = ex.ExpirySec;
+                                    if (!string.IsNullOrEmpty(acc.Email)) OAuthTokenCache[acc.Email] = ex;
+                                    lock (pairWinnerLock)
+                                    {
+                                        if (string.IsNullOrEmpty(verifiedCid))
+                                        {
+                                            verifiedCid = pairs[pi].ClientId;
+                                            verifiedSec = pairs[pi].ClientSecret;
+                                        }
+                                    }
+                                    return accessToken;
+                                }
+                            }
+
+                            if (sawInvalidClient)
+                            {
+                                List<OAuthClientPair> rescanned = ResolveOAuthCandidatePairs(st, true);
+                                for (int ri = 0; ri < rescanned.Count; ri++)
+                                {
+                                    CachedOAuthAccessToken ex = await ExchangeRefreshTokenAsync(refreshToken, rescanned[ri].ClientId, rescanned[ri].ClientSecret, nowSec).ConfigureAwait(false);
+                                    if (ex != null && ex.AccessToken != "__INVALID_CLIENT__" && !string.IsNullOrEmpty(ex.AccessToken))
+                                    {
+                                        accessToken = ex.AccessToken;
+                                        expirySec = ex.ExpirySec;
+                                        if (!string.IsNullOrEmpty(acc.Email)) OAuthTokenCache[acc.Email] = ex;
+                                        lock (pairWinnerLock)
+                                        {
+                                            verifiedCid = rescanned[ri].ClientId;
+                                            verifiedSec = rescanned[ri].ClientSecret;
+                                        }
+                                        return accessToken;
+                                    }
+                                }
+                            }
+                            return accessToken;
+                        };
+
+                        accessToken = await ensureFreshTokenAsync(false).ConfigureAwait(false);
+                        if (string.IsNullOrEmpty(accessToken)) return;
+
+                        string ua = ResolveQuotaHttpUserAgent();
+                        long fetchNowMs = NowMs();
+
+                        Func<string, string, Task<HttpResponseMessage>> postV1Async = async delegate(string endpoint, string token)
+                        {
+                            HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, "https://daily-cloudcode-pa.googleapis.com/v1internal:" + endpoint);
+                            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                            req.Headers.TryAddWithoutValidation("User-Agent", ua);
+                            req.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+                            return await SharedHttp.SendAsync(req).ConfigureAwait(false);
+                        };
+
+                        using (HttpResponseMessage rqsRes = await postV1Async("retrieveUserQuotaSummary", accessToken).ConfigureAwait(false))
+                        {
+                            HttpResponseMessage activeRes = rqsRes;
+                            HttpResponseMessage retryRes = null;
+                            try
+                            {
+                                if (activeRes.StatusCode == System.Net.HttpStatusCode.Unauthorized && !string.IsNullOrEmpty(refreshToken))
+                                {
+                                    CachedOAuthAccessToken removed;
+                                    if (!string.IsNullOrEmpty(acc.Email)) OAuthTokenCache.TryRemove(acc.Email, out removed);
+                                    string retriedTok = await ensureFreshTokenAsync(true).ConfigureAwait(false);
+                                    if (!string.IsNullOrEmpty(retriedTok))
+                                    {
+                                        retryRes = await postV1Async("retrieveUserQuotaSummary", retriedTok).ConfigureAwait(false);
+                                        activeRes = retryRes;
+                                    }
+                                }
+                                if (activeRes.IsSuccessStatusCode)
+                                {
+                                    string rqsBody = await activeRes.Content.ReadAsStringAsync().ConfigureAwait(false);
+                                    AccountQuotaInfo parsedSummary;
+                                    if (ParseQuotaSummaryResponse(rqsBody, acc, fetchNowMs, out parsedSummary))
+                                    {
+                                        oauthUpdates[acc.Email] = parsedSummary;
+                                        return;
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                if (retryRes != null) retryRes.Dispose();
+                            }
+                        }
+
+                        // 兜底：若 retrieveUserQuotaSummary 未返回分组，降级调用 fetchAvailableModels（同样使用新版 UA）
+                        using (HttpResponseMessage res = await postV1Async("fetchAvailableModels", accessToken).ConfigureAwait(false))
+                        {
+                            if (!res.IsSuccessStatusCode) return;
+                            string body = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            Dictionary<string, object> data = MiniJson.ParseObject(body);
+                            Dictionary<string, object> models = data.ContainsKey("models") ? data["models"] as Dictionary<string, object> : null;
+                            if (models == null || models.Count == 0) return;
+
+                            AccountQuotaInfo q = new AccountQuotaInfo();
+                            q.UpdatedAtMs = fetchNowMs;
+                            q.Source = "oauth";
+                            double? gemMin = null; long gemRst = 0;
+                            double? clMin = null; long clRst = 0;
+                            double minPct = 100.0;
+                            long earliestReset = 0;
+                            int matchedModels = 0;
+                            foreach (KeyValuePair<string, object> mkv in models)
+                            {
+                                Dictionary<string, object> mo = mkv.Value as Dictionary<string, object>;
+                                if (mo == null) continue;
+                                Dictionary<string, object> qi = mo.ContainsKey("quotaInfo") ? mo["quotaInfo"] as Dictionary<string, object> : null;
+                                if (qi == null || !qi.ContainsKey("remainingFraction")) continue;
+                                double? rf = ToNullableDouble(qi["remainingFraction"]);
+                                if (!rf.HasValue) continue;
+                                double pct = Math.Max(0.0, Math.Min(100.0, Math.Round(rf.Value * 1000.0) / 10.0));
+                                long rMs = ParseIsoResetMs(qi.ContainsKey("resetTime") ? qi["resetTime"] : null);
+                                matchedModels++;
+                                if (pct < minPct) minPct = pct;
+                                if (rMs > 0 && (earliestReset == 0 || rMs < earliestReset)) earliestReset = rMs;
+                                string mLabel = (mo.ContainsKey("displayName") && mo["displayName"] != null ? Convert.ToString(mo["displayName"]) : mkv.Key).ToLowerInvariant();
+                                string mKeyLow = (mkv.Key ?? "").ToLowerInvariant();
+                                if (mLabel.IndexOf("gemini", StringComparison.Ordinal) >= 0 || mKeyLow.IndexOf("gemini", StringComparison.Ordinal) >= 0)
+                                {
+                                    if (!gemMin.HasValue || pct < gemMin.Value) { gemMin = pct; gemRst = rMs; }
+                                }
+                                else if (mLabel.IndexOf("claude", StringComparison.Ordinal) >= 0 || mLabel.IndexOf("gpt", StringComparison.Ordinal) >= 0 ||
+                                    mKeyLow.IndexOf("claude", StringComparison.Ordinal) >= 0 || mKeyLow.IndexOf("gpt", StringComparison.Ordinal) >= 0)
+                                {
+                                    if (!clMin.HasValue || pct < clMin.Value) { clMin = pct; clRst = rMs; }
+                                }
+                            }
+                            if (matchedModels > 0)
+                            {
+                                double? prevGemW = null; long prevGemWR = 0;
+                                double? prevClW = null; long prevClWR = 0;
+                                if (acc.Quota != null && acc.Quota.Groups != null)
+                                {
+                                    for (int gi = 0; gi < acc.Quota.Groups.Count; gi++)
+                                    {
+                                        AccountQuotaGroupInfo og = acc.Quota.Groups[gi];
+                                        if (og == null) continue;
+                                        string on = (og.Name ?? "").ToLowerInvariant();
+                                        if (on.IndexOf("gemini", StringComparison.Ordinal) >= 0) { prevGemW = og.BWeekPct; prevGemWR = og.BWeekResetAtMs; }
+                                        else if (on.IndexOf("claude", StringComparison.Ordinal) >= 0 || on.IndexOf("gpt", StringComparison.Ordinal) >= 0) { prevClW = og.BWeekPct; prevClWR = og.BWeekResetAtMs; }
+                                    }
+                                }
+                                if (gemMin.HasValue || prevGemW.HasValue)
+                                {
+                                    AccountQuotaGroupInfo gg = new AccountQuotaGroupInfo();
+                                    gg.Name = "Gemini Models";
+                                    gg.B5hPct = gemMin;
+                                    gg.B5hResetAtMs = gemRst;
+                                    gg.BWeekPct = prevGemW;
+                                    gg.BWeekResetAtMs = prevGemWR;
+                                    gg.EffectivePct = gemMin.HasValue ? gemMin.Value : (prevGemW.HasValue ? prevGemW.Value : 0);
+                                    q.Groups.Add(gg);
+                                }
+                                if (clMin.HasValue || prevClW.HasValue)
+                                {
+                                    AccountQuotaGroupInfo cg = new AccountQuotaGroupInfo();
+                                    cg.Name = "Claude and GPT models";
+                                    cg.B5hPct = clMin;
+                                    cg.B5hResetAtMs = clRst;
+                                    cg.BWeekPct = prevClW;
+                                    cg.BWeekResetAtMs = prevClWR;
+                                    cg.EffectivePct = clMin.HasValue ? clMin.Value : (prevClW.HasValue ? prevClW.Value : 0);
+                                    q.Groups.Add(cg);
+                                }
+                                q.FiveHourPct = gemMin.HasValue ? gemMin.Value : (clMin.HasValue ? clMin.Value : minPct);
+                                q.FiveHourResetAtMs = gemMin.HasValue ? gemRst : (clMin.HasValue ? clRst : earliestReset);
+                                if (acc.Quota != null)
+                                {
+                                    q.WeeklyPct = acc.Quota.WeeklyPct;
+                                    q.WeeklyResetAtMs = acc.Quota.WeeklyResetAtMs;
+                                    q.AvailableCredits = acc.Quota.AvailableCredits;
+                                }
+                                oauthUpdates[acc.Email] = q;
+                            }
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                }));
+            }
+            await Task.WhenAll(tasks.ToArray()).ConfigureAwait(false);
+            gate.Dispose();
+
+            summary.Refreshed = oauthUpdates.Count;
+            summary.Failed = Math.Max(0, summary.Eligible - summary.Refreshed);
+
+            if (oauthUpdates.Count > 0 || !string.IsNullOrEmpty(verifiedCid))
             {
                 lock (VaultIoLock)
                 {
                     AccountVaultState freshSt = ReadVaultStateUnlocked();
                     long mergeNowMs = NowMs();
+                    if (!string.IsNullOrEmpty(verifiedCid) && !string.IsNullOrEmpty(verifiedSec))
+                    {
+                        freshSt.OAuthClientId = verifiedCid;
+                        freshSt.OAuthClientSecret = verifiedSec;
+                    }
                     for (int i = 0; i < freshSt.Accounts.Count; i++)
                     {
                         AccountRecordInfo a = freshSt.Accounts[i];
                         AccountQuotaInfo upd;
                         if (a == null || !oauthUpdates.TryGetValue(a.Email, out upd)) continue;
-                        // 再次确认网络请求期间前端未写入更新鲜的 live 实测数据
+                        // 若刚刚 15s 内前端已回写最新 live 数据则不覆盖；其余场景采纳最新双池实测
+                        long protectWindowMs = forceAll ? 15000L : 60000L;
                         if (a.Quota != null && string.Equals(a.Quota.Source, "live", StringComparison.OrdinalIgnoreCase) &&
-                            (mergeNowMs - a.Quota.UpdatedAtMs) < 600000L)
+                            (mergeNowMs - a.Quota.UpdatedAtMs) < protectWindowMs &&
+                            !(a.Quota.FiveHourResetAtMs > 0 && mergeNowMs >= a.Quota.FiveHourResetAtMs && a.Quota.UpdatedAtMs < a.Quota.FiveHourResetAtMs))
                         {
                             continue;
+                        }
+                        if (a.Quota != null && a.Quota.AvailableCredits.HasValue && !upd.AvailableCredits.HasValue)
+                        {
+                            upd.AvailableCredits = a.Quota.AvailableCredits;
                         }
                         a.Quota = upd;
                     }
                     WriteVaultStateUnlocked(freshSt);
                 }
             }
-            return refreshed;
+            return summary;
         }
 
         public static void ComputeEffectiveQuota(AccountRecordInfo acc, long nowMs, out double? eff5h, out long r5At, out bool r5Reset, out double? effW, out long rWAt, out bool rWReset, out double? effMin)
@@ -2747,6 +3289,7 @@ namespace AgyClaudeStyle
             root["activeEmail"] = effectiveActive;
             root["autoSwitchEnabled"] = st.AutoSwitchEnabled;
             root["priorityReturnEnabled"] = st.PriorityReturnEnabled;
+            root["autoResumeEnabled"] = st.AutoResumeEnabled;
             root["autoSwitchThresholdPct"] = st.AutoSwitchThresholdPct;
             root["autoSwitchCooldownSec"] = st.AutoSwitchCooldownSec;
             root["lastSwitchAtMs"] = st.LastSwitchAtMs;
@@ -2946,6 +3489,128 @@ namespace AgyClaudeStyle
             res.Ok = launched;
             res.Reason = launched ? "ok" : "launch-failed";
             return res;
+        }
+
+        public static string GetPendingResumePath()
+        {
+            return Path.Combine(GetVaultDir(), "pending-resume.json");
+        }
+
+        public static PendingResumeState ReadPendingResume()
+        {
+            lock (VaultIoLock)
+            {
+                string path = GetPendingResumePath();
+                if (!File.Exists(path)) return null;
+                try
+                {
+                    Dictionary<string, object> root = MiniJson.ParseObject(File.ReadAllText(path, Encoding.UTF8));
+                    if (root == null) return null;
+                    PendingResumeState st = new PendingResumeState();
+                    st.CreatedAtMs = ToLong(root.ContainsKey("createdAtMs") ? root["createdAtMs"] : null, 0);
+                    st.ExpiresAtMs = ToLong(root.ContainsKey("expiresAtMs") ? root["expiresAtMs"] : null, 0);
+                    st.TargetEmail = root.ContainsKey("targetEmail") && root["targetEmail"] != null ? Convert.ToString(root["targetEmail"]).Trim().ToLowerInvariant() : "";
+                    st.SwitchReason = root.ContainsKey("switchReason") && root["switchReason"] != null ? Convert.ToString(root["switchReason"]) : "";
+                    long now = NowMs();
+                    if (st.ExpiresAtMs > 0 && now > st.ExpiresAtMs)
+                    {
+                        try { File.Delete(path); } catch { }
+                        return null;
+                    }
+                    if (root.ContainsKey("items") && root["items"] is List<object>)
+                    {
+                        List<object> rawList = (List<object>)root["items"];
+                        for (int i = 0; i < rawList.Count; i++)
+                        {
+                            Dictionary<string, object> d = rawList[i] as Dictionary<string, object>;
+                            if (d == null) continue;
+                            string cid = d.ContainsKey("cascadeId") && d["cascadeId"] != null ? Convert.ToString(d["cascadeId"]).Trim() : "";
+                            if (string.IsNullOrEmpty(cid)) continue;
+                            PendingResumeItem item = new PendingResumeItem();
+                            item.CascadeId = cid;
+                            item.Title = d.ContainsKey("title") && d["title"] != null ? Convert.ToString(d["title"]) : "";
+                            item.Reason = d.ContainsKey("reason") && d["reason"] != null ? Convert.ToString(d["reason"]) : "stopped";
+                            item.StepCount = (int)ToLong(d.ContainsKey("stepCount") ? d["stepCount"] : null, 0);
+                            item.IsActivePage = d.ContainsKey("isActivePage") && Equals(d["isActivePage"], true);
+                            item.Resumed = d.ContainsKey("resumed") && Equals(d["resumed"], true);
+                            if (!item.Resumed) st.Items.Add(item);
+                        }
+                    }
+                    if (st.Items.Count == 0)
+                    {
+                        try { File.Delete(path); } catch { }
+                        return null;
+                    }
+                    return st;
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+        }
+
+        public static void WritePendingResume(PendingResumeState st)
+        {
+            lock (VaultIoLock)
+            {
+                string path = GetPendingResumePath();
+                if (st == null || st.Items == null || st.Items.Count == 0)
+                {
+                    try { if (File.Exists(path)) File.Delete(path); } catch { }
+                    return;
+                }
+                Dictionary<string, object> root = new Dictionary<string, object>(StringComparer.Ordinal);
+                root["createdAtMs"] = st.CreatedAtMs;
+                root["expiresAtMs"] = st.ExpiresAtMs;
+                root["targetEmail"] = st.TargetEmail ?? "";
+                root["switchReason"] = st.SwitchReason ?? "";
+                List<object> items = new List<object>();
+                for (int i = 0; i < st.Items.Count; i++)
+                {
+                    PendingResumeItem it = st.Items[i];
+                    if (it == null || string.IsNullOrEmpty(it.CascadeId)) continue;
+                    Dictionary<string, object> d = new Dictionary<string, object>(StringComparer.Ordinal);
+                    d["cascadeId"] = it.CascadeId;
+                    d["title"] = it.Title ?? "";
+                    d["reason"] = it.Reason ?? "stopped";
+                    d["stepCount"] = it.StepCount;
+                    d["isActivePage"] = it.IsActivePage;
+                    d["resumed"] = it.Resumed;
+                    items.Add(d);
+                }
+                root["items"] = items;
+                WriteFileAtomic(path, MiniJson.Stringify(root, true) + "\n");
+            }
+        }
+
+        public static void MarkPendingResumeHandled(string cascadeId)
+        {
+            if (string.IsNullOrEmpty(cascadeId)) return;
+            lock (VaultIoLock)
+            {
+                PendingResumeState cur = ReadPendingResume();
+                if (cur == null) return;
+                List<PendingResumeItem> remaining = new List<PendingResumeItem>();
+                for (int i = 0; i < cur.Items.Count; i++)
+                {
+                    if (!string.Equals(cur.Items[i].CascadeId, cascadeId, StringComparison.Ordinal))
+                    {
+                        remaining.Add(cur.Items[i]);
+                    }
+                }
+                cur.Items = remaining;
+                WritePendingResume(cur);
+            }
+        }
+
+        public static void ClearPendingResume()
+        {
+            lock (VaultIoLock)
+            {
+                string path = GetPendingResumePath();
+                try { if (File.Exists(path)) File.Delete(path); } catch { }
+            }
         }
     }
 }

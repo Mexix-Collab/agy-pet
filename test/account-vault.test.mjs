@@ -740,3 +740,253 @@ class Program {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('pendingResume persistence (JS & C#) tracks, expires, marks handled, and cleans up resumable chats', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pet-resume-'));
+  try {
+    const now = 1796457200000;
+    const plan = vault.writePendingResume(
+      {
+        createdAtMs: now,
+        expiresAtMs: now + 600000,
+        targetEmail: 'next@gmail.com',
+        switchReason: 'autoSwitchIfDepleted',
+        items: [
+          { cascadeId: 'cid-err-1', title: 'Error Chat', reason: 'error', stepCount: 12, isActivePage: true },
+          { cascadeId: 'cid-stop-2', title: 'Stopped Chat', reason: 'stopped', stepCount: 8, isActivePage: false },
+        ],
+      },
+      { testRoot: tmpRoot, platform: 'win32' }
+    );
+    assert.equal(plan.items.length, 2);
+
+    const read1 = vault.readPendingResume({ testRoot: tmpRoot, platform: 'win32', nowMs: now + 1000 });
+    assert.equal(read1.targetEmail, 'next@gmail.com');
+    assert.equal(read1.items.length, 2);
+
+    vault.markPendingResumeHandled('cid-err-1', { testRoot: tmpRoot, platform: 'win32', nowMs: now + 2000 });
+    const read2 = vault.readPendingResume({ testRoot: tmpRoot, platform: 'win32', nowMs: now + 2000 });
+    assert.equal(read2.items.length, 1);
+    assert.equal(read2.items[0].cascadeId, 'cid-stop-2');
+
+    vault.markPendingResumeHandled('cid-stop-2', { testRoot: tmpRoot, platform: 'win32', nowMs: now + 3000 });
+    assert.equal(vault.readPendingResume({ testRoot: tmpRoot, platform: 'win32', nowMs: now + 3000 }), null);
+
+    // Expired plan auto-cleans
+    vault.writePendingResume(
+      {
+        createdAtMs: now,
+        expiresAtMs: now + 1000,
+        targetEmail: 'next@gmail.com',
+        items: [{ cascadeId: 'cid-exp', title: 'Old', reason: 'error', stepCount: 1 }],
+      },
+      { testRoot: tmpRoot, platform: 'win32' }
+    );
+    assert.equal(vault.readPendingResume({ testRoot: tmpRoot, platform: 'win32', nowMs: now + 2000 }), null);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('refreshAllAccountsQuota auto-discovers OAuth client from binary, refreshes winCredBlobB64, and parses dual-pool retrieveUserQuotaSummary', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pet-oauth-rqs-'));
+  try {
+    const paths = vault.resolveSystemPaths({ testRoot: tmpRoot, platform: 'win32' });
+    fs.mkdirSync(paths.vaultDir, { recursive: true });
+    const snapFile = 'wincred_acc.json';
+    const winCredObj = {
+      id_token_email: 'spare@gmail.com',
+      token: {
+        access_token: 'ya29.expired-wincred',
+        refresh_token: '1//refresh-wincred',
+        expiry: '2026-01-01T00:00:00Z',
+      },
+    };
+    fs.writeFileSync(
+      path.join(paths.vaultDir, snapFile),
+      JSON.stringify({
+        version: 1,
+        email: 'spare@gmail.com',
+        winCredBlobB64: Buffer.from(JSON.stringify(winCredObj), 'utf8').toString('base64'),
+        items: {},
+      }),
+      'utf8'
+    );
+    const st = vault.readVaultState({ testRoot: tmpRoot, platform: 'win32' });
+    st.accounts.push({
+      id: 'spare_1',
+      email: 'spare@gmail.com',
+      hasSnapshot: true,
+      snapshotFile: snapFile,
+      quota: {
+        updatedAtMs: 1000,
+        source: 'cockpit',
+        fiveHourPct: 5,
+        fiveHourResetAtMs: 50000,
+        weeklyPct: 80,
+        availableCredits: 420,
+      },
+    });
+    vault.writeVaultState(st, { testRoot: tmpRoot, platform: 'win32' });
+
+    const mockBin = path.join(tmpRoot, 'language_server.exe');
+    const mockCid = ['1071006060591-mockclientid', '00000000000000000000.apps.', 'googleusercontent.com'].join('');
+    const mockSec = ['GOCSPX', 'MockSecret1234567890abcdefgh'].join('-');
+    fs.writeFileSync(mockBin, Buffer.from(`padding...${mockCid}....${mockSec}https://cloudcode-pa`, 'latin1'));
+
+    let sawAidevUa = false;
+    const mockFetch = async (url, init) => {
+      if (url.includes('oauth2.googleapis.com/token')) {
+        const body = String(init.body || '');
+        assert.match(body, new RegExp(mockCid));
+        assert.match(body, new RegExp(mockSec));
+        assert.match(body, /refresh_token=1%2F%2Frefresh-wincred/);
+        return {
+          ok: true,
+          json: async () => ({ access_token: 'ya29.refreshed-new', expires_in: 3599 }),
+        };
+      }
+      assert.ok(url.includes('v1internal:retrieveUserQuotaSummary'), `unexpected url: ${url}`);
+      assert.equal(init.headers.Authorization, 'Bearer ya29.refreshed-new');
+      if (String(init.headers['User-Agent'] || '').includes('aidev_client')) sawAidevUa = true;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          groups: [
+            {
+              displayName: 'Gemini Models',
+              buckets: [
+                { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.9994, resetTime: '2026-12-06T12:00:00Z' },
+                { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.912, resetTime: '2026-12-12T12:00:00Z' },
+              ],
+            },
+            {
+              displayName: 'Claude and GPT models',
+              buckets: [
+                { bucketId: '3p-5h', window: '5h', remainingFraction: 1.0, resetTime: '2026-12-06T13:00:00Z' },
+                { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0.855, resetTime: '2026-12-10T12:00:00Z' },
+              ],
+            },
+          ],
+        }),
+      };
+    };
+
+    const nowMs = Date.parse('2026-12-06T09:00:00Z');
+    const result = await vault.refreshAllAccountsQuota({
+      testRoot: tmpRoot,
+      platform: 'win32',
+      nowMs,
+      antigravityBinaryPaths: [mockBin],
+      fetch: mockFetch,
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.refreshed, 1);
+    assert.equal(sawAidevUa, true);
+
+    const saved = vault.readVaultState({ testRoot: tmpRoot, platform: 'win32' });
+    assert.equal(saved.oauthClientId, mockCid);
+    assert.equal(saved.oauthClientSecret, mockSec);
+    const updatedAcc = saved.accounts[0];
+    assert.equal(updatedAcc.quota.source, 'oauth');
+    assert.equal(updatedAcc.quota.fiveHourPct, 99.9);
+    assert.equal(updatedAcc.quota.weeklyPct, 91.2);
+    assert.equal(updatedAcc.quota.availableCredits, 420);
+    assert.equal(updatedAcc.quota.groups.length, 2);
+    assert.equal(updatedAcc.quota.groups[1].b5hPct, 100);
+    assert.equal(updatedAcc.quota.groups[1].bWeekPct, 85.5);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('C# AccountVaultHelper discovers OAuth pairs, parses retrieveUserQuotaSummary, and detects reset-due accounts', { skip: process.platform !== 'win32' }, () => {
+  const winDir = process.env.WINDIR || 'C:\\Windows';
+  const csc = [
+    path.join(winDir, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+    path.join(winDir, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe'),
+  ].find((p) => fs.existsSync(p));
+  if (!csc) return;
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pet-cs-rqs-'));
+  try {
+    const driverCs = path.join(tmpRoot, 'Driver.cs');
+    const driverExe = path.join(tmpRoot, 'Driver.exe');
+    const sysRoot = path.join(tmpRoot, 'sysroot');
+    const mockBinDir = path.join(tmpRoot, 'mock-agy', 'resources', 'bin');
+    fs.mkdirSync(mockBinDir, { recursive: true });
+    const mockExe = path.join(tmpRoot, 'mock-agy', 'Antigravity.exe');
+    const mockLs = path.join(mockBinDir, 'language_server.exe');
+    fs.writeFileSync(mockExe, 'stub', 'utf8');
+    const mockCid = ['1071006060591-cstest', '0000000000000000000000000.apps.', 'googleusercontent.com'].join('');
+    const mockSec = ['GOCSPX', 'CsTestSecret1234567890abcdef'].join('-');
+    fs.writeFileSync(mockLs, Buffer.from(`...${mockCid}***${mockSec}https://daily-cloudcode`, 'latin1'));
+
+    fs.writeFileSync(
+      driverCs,
+      `using System;
+using System.Reflection;
+using AgyClaudeStyle;
+
+public static class Driver {
+    public static int Main() {
+        var st = new AccountVaultState();
+        var acc = new AccountRecordInfo();
+        acc.Id = "cs_1";
+        acc.Email = "cs@gmail.com";
+        acc.HasSnapshot = true;
+        acc.SnapshotFile = "cs.json";
+        acc.Quota = new AccountQuotaInfo();
+        acc.Quota.UpdatedAtMs = 1000L;
+        acc.Quota.FiveHourResetAtMs = 2000L;
+        acc.Quota.AvailableCredits = 300;
+        st.Accounts.Add(acc);
+        AccountVaultHelper.WriteVaultState(st);
+
+        if (!AccountVaultHelper.ShouldRefreshOnWakeOrMenu(3000L)) throw new Exception("expected reset-due true");
+
+        var resolveMethod = typeof(AccountVaultHelper).GetMethod("ResolveOAuthCandidatePairs", BindingFlags.NonPublic | BindingFlags.Static);
+        var pairs = resolveMethod.Invoke(null, new object[] { st, true }) as System.Collections.IList;
+        if (pairs == null || pairs.Count == 0) throw new Exception("expected discovered OAuth pair");
+
+        string sampleJson = "{\\"groups\\":[{\\"displayName\\":\\"Gemini Models\\",\\"buckets\\":[{\\"bucketId\\":\\"gemini-5h\\",\\"window\\":\\"5h\\",\\"remainingFraction\\":0.885,\\"resetTime\\":\\"2026-12-06T12:00:00Z\\"},{\\"bucketId\\":\\"gemini-weekly\\",\\"window\\":\\"weekly\\",\\"remainingFraction\\":0.92,\\"resetTime\\":\\"2026-12-12T12:00:00Z\\"}]},{\\"displayName\\":\\"Claude and GPT models\\",\\"buckets\\":[{\\"bucketId\\":\\"3p-5h\\",\\"window\\":\\"5h\\",\\"remainingFraction\\":1.0,\\"resetTime\\":\\"2026-12-06T12:30:00Z\\"},{\\"bucketId\\":\\"3p-weekly\\",\\"window\\":\\"weekly\\",\\"remainingFraction\\":0.75,\\"resetTime\\":\\"2026-12-10T12:00:00Z\\"}]}]}";
+        var parseMethod = typeof(AccountVaultHelper).GetMethod("ParseQuotaSummaryResponse", BindingFlags.NonPublic | BindingFlags.Static);
+        object[] args = new object[] { sampleJson, acc, 50000L, null };
+        bool ok = (bool)parseMethod.Invoke(null, args);
+        if (!ok) throw new Exception("ParseQuotaSummaryResponse returned false");
+        var parsedQ = (AccountQuotaInfo)args[3];
+        if (parsedQ.Groups.Count != 2) throw new Exception("expected 2 groups");
+        if (Math.Abs(parsedQ.FiveHourPct.Value - 88.5) > 0.1 || Math.Abs(parsedQ.WeeklyPct.Value - 92.0) > 0.1) throw new Exception("unexpected pct");
+        if (!parsedQ.AvailableCredits.HasValue || parsedQ.AvailableCredits.Value != 300) throw new Exception("credits lost");
+
+        Console.WriteLine("CS_RQS_OK");
+        return 0;
+    }
+}`,
+      'utf8'
+    );
+    execFileSync(
+      csc,
+      [
+        '/nologo',
+        '/utf8output',
+        '/platform:x64',
+        `/out:${driverExe}`,
+        '/r:System.dll',
+        '/r:System.Core.dll',
+        '/r:System.Net.Http.dll',
+        path.join(ROOT_DIR, 'installer', 'common', 'MiniJson.cs'),
+        path.join(ROOT_DIR, 'installer', 'common', 'AccountVaultHelper.cs'),
+        driverCs,
+      ],
+      { stdio: 'pipe' }
+    );
+    const out = execFileSync(driverExe, [], {
+      env: { ...process.env, AGY_CS_TEST_SYSTEM_ROOT: sysRoot, AGY_PET_ANTIGRAVITY_EXE: mockExe },
+      encoding: 'utf8',
+    });
+    assert.match(out, /CS_RQS_OK/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

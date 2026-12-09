@@ -360,7 +360,9 @@
       border-color: rgba(248, 113, 113, 0.85);
     }
     .task-card[data-state="waiting"] {
-      border-color: rgba(251, 191, 36, 0.85);
+      border-color: rgba(245, 158, 11, 0.96);
+      box-shadow: 0 5px 18px rgba(245, 158, 11, 0.34), 0 0 0 1px rgba(251, 191, 36, 0.28) inset;
+      animation: waitingCardPulse 1.8s ease-in-out infinite;
     }
 
     .task-pill {
@@ -479,9 +481,10 @@
     }
     .task-card[data-state="waiting"] .task-dot {
       color: #fffbeb;
-      background: rgba(251, 191, 36, 0.28);
+      background: rgba(251, 191, 36, 0.34);
       border-color: #fbbf24;
-      box-shadow: 0 0 8px rgba(251, 191, 36, 0.65);
+      box-shadow: 0 0 10px rgba(251, 191, 36, 0.82);
+      animation: dotPulse 1.2s ease-in-out infinite;
     }
 
     /* ── 2b. 人物头像上方数字圆圈模式（1 / 2 / 3 极简徽章 + 一键切换圆圈） ── */
@@ -947,6 +950,10 @@
     @keyframes dotPulse {
       0%, 100% { transform: scale(0.9); opacity: 0.7; }
       50% { transform: scale(1.25); opacity: 1; }
+    }
+    @keyframes waitingCardPulse {
+      0%, 100% { box-shadow: 0 4px 14px rgba(245, 158, 11, 0.28), 0 0 0 1px rgba(251, 191, 36, 0.24) inset; }
+      50% { box-shadow: 0 6px 22px rgba(245, 158, 11, 0.52), 0 0 0 1.5px rgba(251, 191, 36, 0.52) inset; }
     }
     @keyframes barFlow {
       0% { background-position: 0% 50%; }
@@ -3266,6 +3273,9 @@
         if (state.prefs.workAnimEnabled && !state.dragging && !state.throwing && state.sleepPhase === 'awake') {
           const ws = state.telemetry.workState;
           if (state.telemetry.running) {
+            if (ws === 'waiting' && prevState !== 'waiting') {
+              triggerSquash(0.68);
+            }
             if ((ws === 'thinking' || ws === 'working' || ws === 'waiting') && prevState !== ws) {
               cancelMove();
               const work = resolveWorkAnim();

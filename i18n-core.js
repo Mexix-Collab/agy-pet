@@ -95,7 +95,7 @@
 
   // Never descend into opt-out plugin roots or effort pills controlled by our runtime.
   const OPT_OUT = '[data-ag-no-i18n], [data-ag-cs-effort]';
-  // Code / editing surfaces: text is untouched, but nested toolbar buttons (e.g. "Copy code") are UI.
+  // Code / editing / diff surfaces: text is untouched, but nested toolbar buttons (e.g. "Copy code") are UI.
   const HARD = [
     'script',
     'style',
@@ -111,14 +111,44 @@
     'select',
     '[contenteditable="true"]',
     '.monaco-editor',
+    '.cm-editor',
     '.xterm',
     '.font-mono',
+    '.code-line',
+    '[data-diff-type]',
+    '[data-testid="csv-file-viewer"] table',
+    '[data-testid="markdown-frontmatter"]',
   ].join(',');
-  // Conversation content containers: prose/user messages untouched except interactive controls inside.
+  // Conversation, thinking, review, and artifact content containers: text untouched except nested interactive controls.
   const CONTENT = [
     '[data-testid="planner-response-text"]',
+    '[data-testid="progress-update-response-text"]',
+    '[data-testid="planner-response-debug-error"]',
+    '[data-testid="agent-message-bubble"]',
+    '[data-testid="teammate-message-bubble"]',
+    '[data-testid="live-agent-turn"]',
+    '[data-testid="live-user-turn"]',
+    '[data-testid="transcript-line-text"]',
+    '.cursor-edit',
+    '[data-testid="session-live-thinking-body"]',
+    '[data-testid="browser-subagent-thinking"]',
     '[data-testid="user-message-content"]',
     '[data-testid="user-input-step"] .bg-card',
+    'button[data-testid="session-message-quote-block"]',
+    '[data-testid="step-plan-item"]',
+    '[data-testid="ask-question-header-text"]',
+    '[data-testid="ask-question-option-text"]',
+    '[data-testid="feed-details-plan-content"]',
+    '[data-testid="feed-card-latest-reply"]',
+    '[data-testid="commentable-content"]',
+    '[data-testid="comment-card-text"]',
+    '[data-testid="pill-comment-anchor-text"]',
+    '[data-testid="file-title-name"]',
+    '[data-testid="markdown-code-block-preview"]',
+    '[data-testid="automation-instructions-markdown"]',
+    '[data-markdown-root]',
+    '.md-divider-spacing',
+    '[class*="_code:not(pre>code)"]',
     '[class*="_code:not(pre_code)"]',
     '.prose',
     '.markdown',
@@ -165,6 +195,7 @@
    */
   function createDomTranslator(resolveBundle, options = {}) {
     const contentSel = joinSel(CONTENT, options && options.content);
+    const fencedSel = HARD + ',' + contentSel;
     const namesSel = joinSel(NAMES, options && options.names);
     const controlsSel = joinSel(CONTROLS, options && options.controls);
     const resolveExtraRules = typeof options?.extraRules === 'function' ? options.extraRules : null;
@@ -176,6 +207,7 @@
     let bundle = null;
     let compiledRules = [];
     let compiledTimeRules = [];
+    let compiledAllRules = [];
     let sentenceMap = new Map();
     let fragmentSet = new Set();
     let extraLocales = null;
@@ -188,6 +220,7 @@
       bundle = null;
       compiledRules = [];
       compiledTimeRules = [];
+      compiledAllRules = [];
       sentenceMap = new Map();
       fragmentSet = new Set();
     }
@@ -234,6 +267,7 @@
         re: new RegExp(src, flags),
         to,
       }));
+      compiledAllRules = compiledRules.concat(compiledTimeRules);
       sentenceMap = new Map((nextBundle.sentences || []).map(([text, parts]) => [text, parts]));
       fragmentSet = new Set((nextBundle.sentences || []).flatMap(([, parts]) => Object.keys(parts)));
     }
@@ -302,7 +336,7 @@
         const d = lookup(text, el);
         if (d != null) return d;
       }
-      const list = zone === 2 ? compiledRules.concat(compiledTimeRules) : compiledTimeRules;
+      const list = zone === 2 ? compiledAllRules : compiledTimeRules;
       for (const rule of list) {
         const m = text.match(rule.re);
         if (m) {
@@ -317,15 +351,10 @@
     function zoneOf(el) {
       if (!el) return 0;
       if (closestSel(el, OPT_OUT)) return 0;
-      const hard = closestSel(el, HARD);
-      if (hard) {
+      const fenced = closestSel(el, fencedSel);
+      if (fenced) {
         const ctl = closestSel(el, controlsSel);
-        return ctl && hard.contains(ctl) ? 2 : 0;
-      }
-      const content = closestSel(el, contentSel);
-      if (content) {
-        const ctl = closestSel(el, controlsSel);
-        return ctl && content.contains(ctl) ? 2 : 0;
+        return ctl && ctl !== fenced && fenced.contains(ctl) ? 2 : 0;
       }
       const names = closestSel(el, namesSel);
       if (!names) return 2;
@@ -385,6 +414,8 @@
 
     function walkControlsIn(el) {
       if (!el || typeof el.querySelectorAll !== 'function' || closestSel(el, OPT_OUT)) return;
+      // Fast path for leaf streaming elements (e.g. <span>, <code>, <strong>) that cannot contain nested buttons.
+      if ('firstElementChild' in el && !el.firstElementChild) return;
       for (const ctl of el.querySelectorAll(controlsSel)) {
         if (!closestSel(ctl, OPT_OUT)) walk(ctl);
       }
@@ -396,8 +427,9 @@
       if (root.nodeType !== 1 && root.nodeType !== 9) return;
       if (root.nodeType === 1) {
         if (closestSel(root, OPT_OUT)) return;
-        const fenced = closestSel(root, HARD) || closestSel(root, contentSel);
-        if (fenced && !(closestSel(root, controlsSel) && fenced.contains(closestSel(root, controlsSel)))) {
+        const fenced = closestSel(root, fencedSel);
+        const ctl = fenced ? closestSel(root, controlsSel) : null;
+        if (fenced && !(ctl && ctl !== fenced && fenced.contains(ctl))) {
           if (matchesSel(root, FIELD)) doAttrs(root);
           return walkControlsIn(root);
         }
@@ -410,7 +442,7 @@
         acceptNode: (n) => {
           if (n.nodeType !== 1) return NodeFilter.FILTER_ACCEPT;
           if (matchesSel(n, OPT_OUT)) return NodeFilter.FILTER_REJECT;
-          if (matchesSel(n, HARD) || matchesSel(n, contentSel)) {
+          if (matchesSel(n, fencedSel)) {
             if (matchesSel(n, FIELD)) doAttrs(n);
             contents.push(n);
             return NodeFilter.FILTER_REJECT;
@@ -543,11 +575,28 @@
       const MO = typeof MutationObserver === 'function' ? MutationObserver : targetDoc.defaultView?.MutationObserver;
       if (typeof MO === 'function') {
         observer = new MO((records) => {
+          const seenText = records.length > 1 ? new Set() : null;
+          const seenAdded = records.length > 1 ? new Set() : null;
           for (const r of records) {
-            if (r.type === 'characterData') doText(r.target);
-            else if (r.type === 'attributes') doAttrs(r.target, r.attributeName);
-            else if (r.addedNodes) {
-              for (const n of r.addedNodes) walk(n);
+            if (r.type === 'characterData') {
+              const t = r.target;
+              if (!t || t.isConnected === false) continue;
+              if (seenText) {
+                if (seenText.has(t)) continue;
+                seenText.add(t);
+              }
+              doText(t);
+            } else if (r.type === 'attributes') {
+              if (r.target && r.target.isConnected !== false) doAttrs(r.target, r.attributeName);
+            } else if (r.addedNodes) {
+              for (const n of r.addedNodes) {
+                if (!n || n.isConnected === false) continue;
+                if (seenAdded) {
+                  if (seenAdded.has(n)) continue;
+                  seenAdded.add(n);
+                }
+                walk(n);
+              }
             }
           }
           if (++sincePrune > 500) {

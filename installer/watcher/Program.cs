@@ -611,7 +611,32 @@ namespace AgyClaudeStyle.Watcher
                     string stFinal = await probeWindowStateAsync(sess).ConfigureAwait(false);
                     if (stFinal != "blank-spinner") return;
 
-                    Log("[🩹] 刷新未解除白屏卡壳，自动关闭卡死空白窗并纯净重唤 Antigravity...");
+                    Log("[🩹] 刷新未解除白屏卡壳，尝试忽略缓存强制重载...");
+                    try
+                    {
+                        Dictionary<string, object> hardReloadParams = new Dictionary<string, object>(StringComparer.Ordinal);
+                        hardReloadParams["ignoreCache"] = true;
+                        await sess.SendAsync("Page.reload", hardReloadParams, 5000).ConfigureAwait(false);
+                    }
+                    catch { }
+
+                    for (int ri2 = 0; ri2 < 8; ri2++)
+                    {
+                        await Task.Delay(500).ConfigureAwait(false);
+                        if (sess.IsClosed || isInAccountSwitchProtection()) return;
+                        string stHard = await probeWindowStateAsync(sess).ConfigureAwait(false);
+                        if (stHard == "ready")
+                        {
+                            Log("[🩹] 忽略缓存重载恢复成功，主界面已就绪");
+                            return;
+                        }
+                    }
+
+                    if (sess.IsClosed || isInAccountSwitchProtection()) return;
+                    string stAfterHard = await probeWindowStateAsync(sess).ConfigureAwait(false);
+                    if (stAfterHard != "blank-spinner") return;
+
+                    Log("[🩹] 强制重载仍未解除白屏卡壳，自动关闭卡死空白窗并纯净重唤 Antigravity...");
                     lock (activateLock)
                     {
                         if (!string.IsNullOrEmpty(pendingActivateCid) || !string.IsNullOrEmpty(pendingActivateTitle))
@@ -746,7 +771,306 @@ namespace AgyClaudeStyle.Watcher
                 DateTime loginPageYieldUntilUtc = DateTime.MinValue;
                 DateTime lastLoginPageLogUtc = DateTime.MinValue;
                 long lastAutoSwitchAttemptMs = 0;
+                long lastMenuAutoRefreshMs = 0;
+                int resumingPendingFlag = 0;
                 string pendingSwitchWelcome = "";
+                ManualResetEventSlim exitEvent = new ManualResetEventSlim(false);
+
+                Func<string, string, Task> collectAndPersistPendingResumeAsync = async (targetEmail, switchReason) =>
+                {
+                    try
+                    {
+                        AccountVaultState stRes = AccountVaultHelper.ReadVaultState();
+                        if (!stRes.AutoResumeEnabled)
+                        {
+                            AccountVaultHelper.ClearPendingResume();
+                            return;
+                        }
+                        Dictionary<string, PendingResumeItem> byCid = new Dictionary<string, PendingResumeItem>(StringComparer.Ordinal);
+                        List<AttachedEntry> mainEntries = new List<AttachedEntry>();
+                        foreach (KeyValuePair<string, AttachedEntry> kv in attached)
+                        {
+                            AttachedEntry ae = kv.Value;
+                            if (ae != null && ae.IsMainPage && ae.Session != null && !ae.Session.IsClosed)
+                            {
+                                mainEntries.Add(ae);
+                            }
+                        }
+                        for (int mi = 0; mi < mainEntries.Count; mi++)
+                        {
+                            AttachedEntry ae = mainEntries[mi];
+                            try
+                            {
+                                Task<object> evalTask = ae.Session.EvaluateAsync(
+                                    "(() => { try { return window.__agClaudeStyle && typeof window.__agClaudeStyle.collectResumableConversations === 'function' ? window.__agClaudeStyle.collectResumableConversations() : []; } catch (e) { return []; } })()",
+                                    false);
+                                Task done = await Task.WhenAny(evalTask, Task.Delay(900)).ConfigureAwait(false);
+                                if (done == evalTask && !evalTask.IsFaulted && !evalTask.IsCanceled)
+                                {
+                                    List<object> list = evalTask.Result as List<object>;
+                                    if (list != null)
+                                    {
+                                        for (int li = 0; li < list.Count; li++)
+                                        {
+                                            Dictionary<string, object> d = list[li] as Dictionary<string, object>;
+                                            if (d == null) continue;
+                                            string cid = d.ContainsKey("cascadeId") && d["cascadeId"] != null ? Convert.ToString(d["cascadeId"]).Trim() : "";
+                                            if (string.IsNullOrEmpty(cid)) continue;
+                                            PendingResumeItem item = new PendingResumeItem();
+                                            item.CascadeId = cid;
+                                            item.Title = d.ContainsKey("title") && d["title"] != null ? Convert.ToString(d["title"]) : "";
+                                            item.Reason = d.ContainsKey("reason") && d["reason"] != null ? Convert.ToString(d["reason"]) : "stopped";
+                                            try { item.StepCount = d.ContainsKey("stepCount") && d["stepCount"] != null ? Convert.ToInt32(d["stepCount"]) : 0; } catch { }
+                                            item.IsActivePage = d.ContainsKey("isActivePage") && Equals(d["isActivePage"], true);
+                                            PendingResumeItem existing;
+                                            if (!byCid.TryGetValue(cid, out existing))
+                                            {
+                                                byCid[cid] = item;
+                                            }
+                                            else
+                                            {
+                                                if (item.IsActivePage) existing.IsActivePage = true;
+                                                if (string.Equals(item.Reason, "running", StringComparison.Ordinal) ||
+                                                    (string.Equals(item.Reason, "error", StringComparison.Ordinal) && string.Equals(existing.Reason, "stopped", StringComparison.Ordinal)))
+                                                {
+                                                    existing.Reason = item.Reason;
+                                                }
+                                                if (item.StepCount > existing.StepCount) existing.StepCount = item.StepCount;
+                                                if (string.IsNullOrEmpty(existing.Title) && !string.IsNullOrEmpty(item.Title)) existing.Title = item.Title;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                        if (nekoHost != null)
+                        {
+                            List<NekoTaskItem> snaps = nekoHost.GetResumableTaskSnapshots();
+                            for (int si = 0; si < snaps.Count; si++)
+                            {
+                                NekoTaskItem t = snaps[si];
+                                if (t == null || string.IsNullOrEmpty(t.Id)) continue;
+                                if (!byCid.ContainsKey(t.Id))
+                                {
+                                    PendingResumeItem item = new PendingResumeItem();
+                                    item.CascadeId = t.Id;
+                                    item.Title = !string.IsNullOrEmpty(t.TaskTitle) ? t.TaskTitle : (t.ShortTitle ?? "");
+                                    item.Reason = t.Running ? "running" : "error";
+                                    item.StepCount = t.Steps;
+                                    item.IsActivePage = false;
+                                    byCid[t.Id] = item;
+                                }
+                            }
+                        }
+                        if (byCid.Count > 0)
+                        {
+                            List<PendingResumeItem> ordered = new List<PendingResumeItem>(byCid.Values);
+                            ordered.Sort((a, b) =>
+                            {
+                                if (a.IsActivePage != b.IsActivePage) return a.IsActivePage ? -1 : 1;
+                                int pa = string.Equals(a.Reason, "running", StringComparison.Ordinal) ? 0 : (string.Equals(a.Reason, "error", StringComparison.Ordinal) ? 1 : 2);
+                                int pb = string.Equals(b.Reason, "running", StringComparison.Ordinal) ? 0 : (string.Equals(b.Reason, "error", StringComparison.Ordinal) ? 1 : 2);
+                                if (pa != pb) return pa.CompareTo(pb);
+                                return b.StepCount.CompareTo(a.StepCount);
+                            });
+                            if (ordered.Count > 5) ordered = ordered.GetRange(0, 5);
+                            long nowMsRes = AccountVaultHelper.NowMs();
+                            PendingResumeState plan = new PendingResumeState();
+                            plan.CreatedAtMs = nowMsRes;
+                            plan.ExpiresAtMs = nowMsRes + 600000L;
+                            plan.TargetEmail = (targetEmail ?? "").Trim().ToLowerInvariant();
+                            plan.SwitchReason = switchReason ?? "";
+                            plan.Items = ordered;
+                            AccountVaultHelper.WritePendingResume(plan);
+                            Log(string.Format("[🔁] 切号前已记录 {0} 个中断/报错对话，切号重启后将自动继续恢复", ordered.Count));
+                        }
+                        else
+                        {
+                            AccountVaultHelper.ClearPendingResume();
+                        }
+                    }
+                    catch { }
+                };
+
+                Func<Task> tryResumePendingAfterSwitchAsync = async () =>
+                {
+                    if (Interlocked.CompareExchange(ref resumingPendingFlag, 1, 0) != 0) return;
+                    try
+                    {
+                        PendingResumeState plan = AccountVaultHelper.ReadPendingResume();
+                        if (plan == null || plan.Items == null || plan.Items.Count == 0) return;
+                        AccountVaultState curSt = AccountVaultHelper.ReadVaultState();
+                        if (!curSt.AutoResumeEnabled)
+                        {
+                            AccountVaultHelper.ClearPendingResume();
+                            return;
+                        }
+
+                        List<AttachedEntry> readyEntries = new List<AttachedEntry>();
+                        Dictionary<string, string> entryCurCid = new Dictionary<string, string>(StringComparer.Ordinal);
+                        DateTime readyDeadline = DateTime.UtcNow.AddSeconds(26);
+                        DateTime emailGraceDeadline = DateTime.MinValue;
+                        while (DateTime.UtcNow < readyDeadline && !exitEvent.IsSet)
+                        {
+                            if (Volatile.Read(ref accountSwitchingFlag) != 0) return;
+                            readyEntries.Clear();
+                            entryCurCid.Clear();
+                            bool targetEmailMatched = string.IsNullOrEmpty(plan.TargetEmail);
+                            foreach (KeyValuePair<string, AttachedEntry> kv in attached)
+                            {
+                                AttachedEntry ae = kv.Value;
+                                if (ae == null || !ae.IsMainPage || ae.Session == null || ae.Session.IsClosed) continue;
+                                try
+                                {
+                                    object rObj = await ae.Session.EvaluateAsync(
+                                        "(() => { try { return window.__agClaudeStyle && typeof window.__agClaudeStyle.isResumeReady === 'function' ? window.__agClaudeStyle.isResumeReady() : null; } catch (e) { return null; } })()",
+                                        false).ConfigureAwait(false);
+                                    Dictionary<string, object> rd = rObj as Dictionary<string, object>;
+                                    if (rd != null && rd.ContainsKey("ready") && Equals(rd["ready"], true))
+                                    {
+                                        string em = rd.ContainsKey("email") && rd["email"] != null ? Convert.ToString(rd["email"]).Trim().ToLowerInvariant() : "";
+                                        string cCid = rd.ContainsKey("curCid") && rd["curCid"] != null ? Convert.ToString(rd["curCid"]).Trim() : "";
+                                        if (!string.IsNullOrEmpty(plan.TargetEmail) && string.Equals(em, plan.TargetEmail, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            targetEmailMatched = true;
+                                        }
+                                        readyEntries.Add(ae);
+                                        if (!string.IsNullOrEmpty(cCid)) entryCurCid[kv.Key] = cCid;
+                                    }
+                                }
+                                catch { }
+                            }
+                            if (readyEntries.Count > 0)
+                            {
+                                if (targetEmailMatched) break;
+                                if (emailGraceDeadline == DateTime.MinValue) emailGraceDeadline = DateTime.UtcNow.AddSeconds(3);
+                                else if (DateTime.UtcNow >= emailGraceDeadline) break;
+                            }
+                            await Task.Delay(500).ConfigureAwait(false);
+                        }
+
+                        if (readyEntries.Count == 0)
+                        {
+                            Log("[!] 等待新账号主窗口就绪超时，暂缓本次自动恢复");
+                            return;
+                        }
+
+                        await Task.Delay(900).ConfigureAwait(false);
+                        int resumedCount = 0;
+
+                        for (int idx = 0; idx < plan.Items.Count && !exitEvent.IsSet; idx++)
+                        {
+                            if (Volatile.Read(ref accountSwitchingFlag) != 0) return;
+                            PendingResumeItem item = plan.Items[idx];
+                            if (item == null || string.IsNullOrEmpty(item.CascadeId)) continue;
+
+                            AttachedEntry hostEntry = readyEntries[0];
+                            foreach (KeyValuePair<string, string> ec in entryCurCid)
+                            {
+                                if (string.Equals(ec.Value, item.CascadeId, StringComparison.Ordinal))
+                                {
+                                    AttachedEntry matchedAe;
+                                    if (attached.TryGetValue(ec.Key, out matchedAe) && matchedAe != null && matchedAe.Session != null && !matchedAe.Session.IsClosed)
+                                    {
+                                        hostEntry = matchedAe;
+                                    }
+                                    break;
+                                }
+                            }
+                            if (hostEntry == null || hostEntry.Session == null || hostEntry.Session.IsClosed) continue;
+
+                            bool shouldSendResume = true;
+                            try
+                            {
+                                string inspectJs = "(() => { try { return window.__agClaudeStyle && typeof window.__agClaudeStyle.inspectConversationForResume === 'function' ? window.__agClaudeStyle.inspectConversationForResume("
+                                    + MiniJson.StringifyString(item.CascadeId) + ") : null; } catch (e) { return null; } })()";
+                                object inspObj = await hostEntry.Session.EvaluateAsync(inspectJs, true).ConfigureAwait(false);
+                                Dictionary<string, object> inspDict = inspObj as Dictionary<string, object>;
+                                if (inspDict != null && inspDict.ContainsKey("ok") && Equals(inspDict["ok"], true))
+                                {
+                                    bool isRunNow = inspDict.ContainsKey("isRunning") && Equals(inspDict["isRunning"], true);
+                                    bool needsRes = inspDict.ContainsKey("needsResume") && Equals(inspDict["needsResume"], true);
+                                    int stepsNow = 0;
+                                    try { stepsNow = inspDict.ContainsKey("steps") && inspDict["steps"] != null ? Convert.ToInt32(inspDict["steps"]) : 0; } catch { }
+                                    if (isRunNow)
+                                    {
+                                        shouldSendResume = false;
+                                        AccountVaultHelper.MarkPendingResumeHandled(item.CascadeId);
+                                    }
+                                    else if (!needsRes && item.StepCount > 0 && stepsNow > item.StepCount)
+                                    {
+                                        shouldSendResume = false;
+                                        AccountVaultHelper.MarkPendingResumeHandled(item.CascadeId);
+                                    }
+                                    else if (!needsRes && !string.Equals(item.Reason, "running", StringComparison.Ordinal))
+                                    {
+                                        shouldSendResume = false;
+                                        AccountVaultHelper.MarkPendingResumeHandled(item.CascadeId);
+                                    }
+                                }
+                            }
+                            catch { }
+
+                            if (!shouldSendResume) continue;
+
+                            bool itemHandled = false;
+                            for (int attempt = 0; attempt < 6 && !exitEvent.IsSet; attempt++)
+                            {
+                                if (attempt > 0) await Task.Delay(750).ConfigureAwait(false);
+                                if (hostEntry.Session == null || hostEntry.Session.IsClosed) break;
+                                string resumeJs = "(() => { try { return window.__agClaudeStyle && typeof window.__agClaudeStyle.resumeConversation === 'function' ? window.__agClaudeStyle.resumeConversation("
+                                    + MiniJson.StringifyString(item.CascadeId) + ", { title: " + MiniJson.StringifyString(item.Title ?? "") + ", reason: " + MiniJson.StringifyString(item.Reason ?? "") + " }) : { ok: false, pending: 'not-injected' }; } catch (e) { return { ok: false, reason: String(e) }; } })()";
+                                try
+                                {
+                                    object resObj = await hostEntry.Session.EvaluateAsync(resumeJs, true).ConfigureAwait(false);
+                                    Dictionary<string, object> resDict = resObj as Dictionary<string, object>;
+                                    if (resDict != null)
+                                    {
+                                        bool ok = resDict.ContainsKey("ok") && Equals(resDict["ok"], true);
+                                        if (ok)
+                                        {
+                                            bool submitted = resDict.ContainsKey("submitted") && Equals(resDict["submitted"], true);
+                                            if (submitted) resumedCount++;
+                                            AccountVaultHelper.MarkPendingResumeHandled(item.CascadeId);
+                                            Log(string.Format("[🔁] 已自动恢复对话 {0} (reason={1}, submitted={2})", item.CascadeId, item.Reason, submitted));
+                                            itemHandled = true;
+                                            break;
+                                        }
+                                        string pend = resDict.ContainsKey("pending") && resDict["pending"] != null ? Convert.ToString(resDict["pending"]) : "";
+                                        if (string.IsNullOrEmpty(pend))
+                                        {
+                                            string errR = resDict.ContainsKey("reason") && resDict["reason"] != null ? Convert.ToString(resDict["reason"]) : "unknown";
+                                            Log(string.Format("[!] 自动恢复对话 {0} 失败: {1}", item.CascadeId, errR));
+                                            break;
+                                        }
+                                    }
+                                }
+                                catch { }
+                            }
+                            if (itemHandled && idx + 1 < plan.Items.Count)
+                            {
+                                await Task.Delay(900).ConfigureAwait(false);
+                            }
+                        }
+
+                        AccountVaultHelper.ClearPendingResume();
+                        if (resumedCount > 0)
+                        {
+                            string okMsg = string.Format("🚀 已切至新账号并自动恢复继续 {0} 个中断/报错对话~", resumedCount);
+                            Log("[🔁] " + okMsg);
+                            if (nekoHost != null) nekoHost.ShowNotice(okMsg, "ciallo");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("[!] 切号后自动恢复对话异常: " + ex.Message);
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref resumingPendingFlag, 0);
+                    }
+                };
                 try { AccountVaultHelper.PruneInvalidBackupSnapshots(); } catch { }
                 if (!IsTempTestDir(_baseDir))
                 {
@@ -850,26 +1174,55 @@ namespace AgyClaudeStyle.Watcher
                         else if (action == "refreshCurrentQuota")
                         {
                             try { AccountVaultHelper.SyncFromCockpitLocal(); } catch { }
-                            await triggerFrontendQuotaRefreshAsync().ConfigureAwait(false);
+                            Task<int> liveTask = triggerFrontendQuotaRefreshAsync();
+                            bool resetDue = false;
+                            try { resetDue = AccountVaultHelper.ShouldRefreshOnWakeOrMenu(AccountVaultHelper.NowMs()); } catch { }
+                            if (resetDue)
+                            {
+                                await Task.WhenAll(liveTask, AccountVaultHelper.RefreshAllAccountsQuotaDetailedAsync(false)).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                await liveTask.ConfigureAwait(false);
+                            }
                             await pushAccountsSnapshotAsync().ConfigureAwait(false);
                         }
                         else if (action == "refreshAll")
                         {
-                            if (nekoHost != null) nekoHost.ShowNotice("🔁 正在刷新全部账号实时额度...", "ciallo");
-                            int liveTrig = await triggerFrontendQuotaRefreshAsync().ConfigureAwait(false);
-                            int n = await AccountVaultHelper.RefreshAllAccountsQuotaAsync().ConfigureAwait(false);
+                            if (nekoHost != null) nekoHost.ShowNotice("🔁 正在刷新全部账号实时双池额度...", "ciallo");
+                            Task<int> liveTask = triggerFrontendQuotaRefreshAsync();
+                            Task<QuotaRefreshSummary> poolTask = AccountVaultHelper.RefreshAllAccountsQuotaDetailedAsync(true);
+                            await Task.WhenAll(liveTask, poolTask).ConfigureAwait(false);
+                            int liveTrig = liveTask.Result;
+                            QuotaRefreshSummary qSum = poolTask.Result;
                             if (liveTrig > 0)
                             {
                                 // 等待前端实测回写一小段时间再推送最新全池快照
-                                await Task.Delay(700).ConfigureAwait(false);
+                                await Task.Delay(650).ConfigureAwait(false);
                             }
-                            string msg = n > 0
-                                ? string.Format("✅ 已联网刷新 {0} 个账号实时额度", n)
-                                : (liveTrig > 0
-                                    ? "✅ 已实时刷新当前号并同步全部备用号额度"
-                                    : "✅ 已同步本地与 Cockpit 全部账号额度");
+                            string msg;
+                            if (qSum.Refreshed > 0 && qSum.Failed == 0)
+                            {
+                                msg = string.Format("✅ 已联网刷新全部 {0} 个账号实时双池额度", qSum.Refreshed);
+                            }
+                            else if (qSum.Refreshed > 0)
+                            {
+                                msg = string.Format("⚠️ 已刷新 {0}/{1} 个账号额度（{2} 个需检查网络或重登快照）", qSum.Refreshed, qSum.Eligible, qSum.Failed);
+                            }
+                            else if (qSum.Eligible > 0)
+                            {
+                                msg = liveTrig > 0
+                                    ? "⚠️ 当前号已刷新；备用号联网刷新失败 (0/" + qSum.Eligible + ")，请检查代理或快照凭证"
+                                    : "⚠️ 备用号联网刷新失败 (0/" + qSum.Eligible + ")，请检查代理或快照凭证";
+                            }
+                            else
+                            {
+                                msg = liveTrig > 0
+                                    ? "✅ 已实时刷新当前账号额度（暂无其他快照账号）"
+                                    : "✅ 已同步本地与 Cockpit 全部账号额度";
+                            }
                             Log("[🔑] " + msg);
-                            if (nekoHost != null) nekoHost.ShowNotice(msg, "ciallo");
+                            if (nekoHost != null) nekoHost.ShowNotice(msg, qSum.Failed > 0 && qSum.Refreshed == 0 ? "oops" : "ciallo");
                             await pushAccountsSnapshotAsync().ConfigureAwait(false);
                         }
                         else if (action == "toggleAutoSwitch")
@@ -935,6 +1288,18 @@ namespace AgyClaudeStyle.Watcher
                             if (nekoHost != null) nekoHost.ShowNotice(msg, "ciallo");
                             await pushAccountsSnapshotAsync().ConfigureAwait(false);
                         }
+                        else if (action == "toggleAutoResume")
+                        {
+                            AccountVaultState st = AccountVaultHelper.ReadVaultState();
+                            st.AutoResumeEnabled = !st.AutoResumeEnabled;
+                            AccountVaultHelper.WriteVaultState(st);
+                            string msg = st.AutoResumeEnabled
+                                ? "🚀 已开启：切号后自动继续恢复报错/中断对话"
+                                : "⏸ 已关闭：切号后不自动继续中断对话";
+                            Log("[🔁] " + msg);
+                            if (nekoHost != null) nekoHost.ShowNotice(msg, "ciallo");
+                            await pushAccountsSnapshotAsync().ConfigureAwait(false);
+                        }
                         else if (action == "requestList" || action == "pushSnapshot")
                         {
                             if (action == "requestList")
@@ -942,9 +1307,36 @@ namespace AgyClaudeStyle.Watcher
                                 try { AccountVaultHelper.SyncFromCockpitLocal(); } catch { }
                             }
                             await pushAccountsSnapshotAsync().ConfigureAwait(false);
+                            if (action == "requestList")
+                            {
+                                long mNow = AccountVaultHelper.NowMs();
+                                bool needBgRefresh = false;
+                                try
+                                {
+                                    if (mNow - lastMenuAutoRefreshMs >= 20000L && AccountVaultHelper.ShouldRefreshOnWakeOrMenu(mNow))
+                                    {
+                                        lastMenuAutoRefreshMs = mNow;
+                                        needBgRefresh = true;
+                                    }
+                                }
+                                catch { }
+                                if (needBgRefresh)
+                                {
+                                    Task ignoredMenuRefresh = Task.Run(async delegate()
+                                    {
+                                        try
+                                        {
+                                            int n = await AccountVaultHelper.RefreshAllAccountsQuotaAsync().ConfigureAwait(false);
+                                            if (n > 0) await pushAccountsSnapshotAsync().ConfigureAwait(false);
+                                        }
+                                        catch { }
+                                    });
+                                }
+                            }
                         }
-                        else if (action == "autoSwitch")
+                        else if (action == "autoSwitch" || action == "autoSwitchQuotaErr")
                         {
+                            bool isQuotaErrorTrigger = (action == "autoSwitchQuotaErr");
                             AccountVaultState st = AccountVaultHelper.ReadVaultState();
                             if (!st.AutoSwitchEnabled) return;
 
@@ -1018,11 +1410,22 @@ namespace AgyClaudeStyle.Watcher
                                 double curFloor = Math.Max(st.AutoSwitchThresholdPct + 5.0, 10.0);
                                 if (curCheck >= curFloor)
                                 {
-                                    Log(string.Format("[🔑] 实测当前账号 {0} 仍有 {1}% 额度，取消本次自动切号", curVerifyRec.Email, Math.Round(curCheck)));
-                                    return;
+                                    if (isQuotaErrorTrigger)
+                                    {
+                                        Log(string.Format("[🔑] 界面已捕获额度耗尽报错，跳过缓存额度校验 ({0}% >= {1}%)，继续切换备用账号", Math.Round(curCheck), Math.Round(curFloor)));
+                                    }
+                                    else
+                                    {
+                                        Log(string.Format("[🔑] 实测当前账号 {0} 仍有 {1}% 额度，取消本次自动切号", curVerifyRec.Email, Math.Round(curCheck)));
+                                        return;
+                                    }
                                 }
                             }
                             AccountRecordInfo best = AccountVaultHelper.PickBestFallbackAccount(st, verifyNowMs, arg ?? "");
+                            if (best == null && isQuotaErrorTrigger && !string.IsNullOrEmpty(arg))
+                            {
+                                best = AccountVaultHelper.PickBestFallbackAccount(st, verifyNowMs, "");
+                            }
                             if (best == null)
                             {
                                 int uncaptured = 0;
@@ -1132,7 +1535,8 @@ namespace AgyClaudeStyle.Watcher
                                     if (nekoHost != null) nekoHost.ShowNotice("❌ 未找到 Antigravity 可执行文件，无法重启切号", "oops");
                                     return;
                                 }
-                                Log("[🔑] 开始切换账号至 " + targetEmail + "（关闭 Antigravity -> 替换凭证 -> 重启）...");
+                                Log("[🔑] 开始切换账号至 " + targetEmail + "（采集待恢复对话 -> 关闭 Antigravity -> 替换凭证 -> 重启）...");
+                                await collectAndPersistPendingResumeAsync(targetEmail, isManualSwitch ? "switch" : "autoSwitch").ConfigureAwait(false);
                                 if (nekoHost != null)
                                 {
                                     nekoHost.ResetQuotaCache();
@@ -1196,6 +1600,7 @@ namespace AgyClaudeStyle.Watcher
                                 }
                                 else
                                 {
+                                    AccountVaultHelper.ClearPendingResume();
                                     string failMsg = "❌ 切换账号失败 (" + swRes.Reason + ")";
                                     Log("[!] " + failMsg);
                                     if (nekoHost != null) nekoHost.ShowNotice(failMsg, "oops");
@@ -1240,7 +1645,6 @@ namespace AgyClaudeStyle.Watcher
                 string currentConfigExpr = CdpHelper.BuildConfigScriptExpression(_baseDir, manifest, currentCodeHash);
                 object exprLock = new object();
                 bool hadAttachedWindow = false;
-                ManualResetEventSlim exitEvent = new ManualResetEventSlim(false);
                 EventWaitHandle stopSignal = new EventWaitHandle(false, EventResetMode.ManualReset, "Local\\AGYClaudeStyleStop_" + dirHash);
 
                 RegisteredWaitHandle stopWaitReg = ThreadPool.RegisterWaitForSingleObject(stopSignal, (state, timedOut) =>
@@ -1497,6 +1901,14 @@ namespace AgyClaudeStyle.Watcher
                                         AccountVaultHelper.WriteVaultState(stAcc);
                                         Task ignoredPush = Task.Run(() => pushAccountsSnapshotAsync());
                                     }
+                                    else if (string.Equals(reqType, "setAutoResume", StringComparison.Ordinal))
+                                    {
+                                        bool wantOn = kvAcc.ContainsKey("enabled") && Equals(kvAcc["enabled"], true);
+                                        AccountVaultState stAcc = AccountVaultHelper.ReadVaultState();
+                                        stAcc.AutoResumeEnabled = wantOn;
+                                        AccountVaultHelper.WriteVaultState(stAcc);
+                                        Task ignoredPush = Task.Run(() => pushAccountsSnapshotAsync());
+                                    }
                                     else if (string.Equals(reqType, "loginNew", StringComparison.Ordinal))
                                     {
                                         string em = kvAcc.ContainsKey("email") && kvAcc["email"] != null ? Convert.ToString(kvAcc["email"]) : "";
@@ -1510,7 +1922,10 @@ namespace AgyClaudeStyle.Watcher
                                     else if (string.Equals(reqType, "autoSwitchIfDepleted", StringComparison.Ordinal))
                                     {
                                         string grp = kvAcc.ContainsKey("activeGroup") && kvAcc["activeGroup"] != null ? Convert.ToString(kvAcc["activeGroup"]) : "";
-                                        dispatchAccountAction("autoSwitch", grp);
+                                        string rsn = kvAcc.ContainsKey("reason") && kvAcc["reason"] != null ? Convert.ToString(kvAcc["reason"]) : "";
+                                        bool isQErr = (kvAcc.ContainsKey("quotaError") && Equals(kvAcc["quotaError"], true))
+                                            || string.Equals(rsn, "quota_error", StringComparison.Ordinal);
+                                        dispatchAccountAction(isQErr ? "autoSwitchQuotaErr" : "autoSwitch", grp);
                                     }
                                 }
                                 catch { }
@@ -1650,6 +2065,10 @@ namespace AgyClaudeStyle.Watcher
                             {
                                 nekoHost.ShowNotice(welcomeText, "ciallo");
                             }
+                            if (Volatile.Read(ref accountSwitchingFlag) == 0 && AccountVaultHelper.ReadPendingResume() != null)
+                            {
+                                Task ignoredResume = Task.Run(() => tryResumePendingAfterSwitchAsync());
+                            }
                         }
 
                         string actCid = "";
@@ -1782,6 +2201,7 @@ namespace AgyClaudeStyle.Watcher
                 int noCdpRunningTicks = 0;
                 string warnedNoCdpSig = "";
                 string relaunchedPidSig = "";
+                bool relaunchAttemptedForCurrentRun = false;
                 DateTime lastRelaunchUtc = DateTime.MinValue;
                 string cdpFlagCheckedSig = "";
                 bool cdpFlagCheckedVal = false;
@@ -1802,7 +2222,7 @@ namespace AgyClaudeStyle.Watcher
                         });
                     }
                     catch { }
-                }, null, 15000, 45000);
+                }, null, 4000, 45000);
 
                 try
                 {
@@ -1979,6 +2399,7 @@ namespace AgyClaudeStyle.Watcher
                                 consecutivePortFailures = 0;
                                 noCdpRunningTicks = 0;
                                 warnedNoCdpSig = "";
+                                relaunchAttemptedForCurrentRun = false;
                                 cdpFlagCheckedSig = "";
                                 cdpFlagCheckedVal = false;
 
@@ -2099,10 +2520,11 @@ namespace AgyClaudeStyle.Watcher
                                                     Log("[*] 提示：可在 config.json 中设置 \"autoRelaunchWithCdp\": true 以启用自动温和重启接管");
                                                 }
                                             }
-                                            if (autoRelaunch && relaunchedPidSig != pidSig &&
+                                            if (autoRelaunch && !relaunchAttemptedForCurrentRun && relaunchedPidSig != pidSig &&
                                                 (DateTime.UtcNow - lastRelaunchUtc).TotalSeconds >= 60.0)
                                             {
                                                 relaunchedPidSig = pidSig;
+                                                relaunchAttemptedForCurrentRun = true;
                                                 lastRelaunchUtc = DateTime.UtcNow;
                                                 Log("[↻] autoRelaunchWithCdp 已启用：正在温和重启 Antigravity 并附加 --remote-debugging-port=0 ...");
                                                 bool ok = CdpHelper.RelaunchAntigravityWithCdp(null, 0, 8000);
@@ -2110,12 +2532,13 @@ namespace AgyClaudeStyle.Watcher
                                                 {
                                                     Log("[✓] 已以 CDP 模式重启 Antigravity，等待窗口就绪...");
                                                     noCdpRunningTicks = 0;
+                                                    relaunchAttemptedForCurrentRun = false;
                                                     cdpFlagCheckedSig = "";
                                                     cdpFlagCheckedVal = false;
                                                 }
                                                 else
                                                 {
-                                                    Log("[!] 自动重启未完成，请手动完全退出 Antigravity 后以 --remote-debugging-port=0 启动");
+                                                    Log("[!] 自动重启未完成（为保护正在使用的会话已停止重复关窗），请从「Antigravity (AGY Pet)」快捷方式或完全退出后以 --remote-debugging-port=0 启动");
                                                 }
                                             }
                                         }
@@ -2125,6 +2548,8 @@ namespace AgyClaudeStyle.Watcher
                                 {
                                     noCdpRunningTicks = 0;
                                     warnedNoCdpSig = "";
+                                    relaunchedPidSig = "";
+                                    relaunchAttemptedForCurrentRun = false;
                                     cdpFlagCheckedSig = "";
                                     cdpFlagCheckedVal = false;
                                     if (consecutivePortFailures >= 3 && !(startupGraceEnabled && !hadWin))

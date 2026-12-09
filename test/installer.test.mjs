@@ -330,6 +330,8 @@ test('Windows C# sources define managed launch contract and stay strictly C# 5 c
   assert.ok(csClient.includes('plugin://swarm--'), 'CdpClient.cs must include Swarm sidecar iframe targets');
   assert.ok(csClient.includes("location.protocol === 'plugin:'"), 'CdpClient.cs must skip CSS injection in plugin: sidecars');
   assert.ok(createManifest('v2.0.0').parts.includes('sidecar-core.js'), 'Installer manifest must bundle sidecar-core.js');
+  assert.ok(csClient.includes('IsAntigravityRunInBackgroundEnabled'));
+  assert.ok(csClient.includes('hadVisBefore'), 'CloseAntigravityGracefully must check pre-close visibility before force-killing');
   assert.equal(csClient.includes('System.Windows.Forms'), false, 'CdpClient.cs must not reference System.Windows.Forms');
 
   assert.match(csWatcher, /--launch/);
@@ -341,7 +343,13 @@ test('Windows C# sources define managed launch contract and stay strictly C# 5 c
   assert.ok(csWatcher.includes('GetConfigBool(nextCfg, "autoRelaunchWithCdp", true)'));
   assert.equal(csWatcher.includes('GetConfigBool(nextCfg, "autoRelaunchWithCdp")'), false);
   assert.equal(csWatcher.includes('"autoRelaunchWithCdp", false'), false);
+  assert.ok(csWatcher.includes('relaunchAttemptedForCurrentRun'), 'watcher must not repeat-harass running non-CDP session');
   assert.equal(csWatcher.includes('System.Windows.Forms'), false, 'watcher/Program.cs must not reference System.Windows.Forms');
+
+  const csNeko = fs.readFileSync(path.join(ROOT_DIR, 'installer', 'watcher', 'DesktopNeko.cs'), 'utf8');
+  assert.ok(csNeko.includes('79e0aea4-990b-42d9-aa1d-0fcc2e5bc7f1'), 'DesktopNeko must use exact ICoreWebView2ProcessFailedEventHandler IID');
+  assert.ok(csNeko.includes('OnWebViewProcessFailed'), 'DesktopNeko must handle WebView2 ProcessFailed recovery');
+  assert.ok(csNeko.includes('IsWebViewHealthy'), 'DesktopNekoHost.IsPetUiAlive must verify WebView2 health');
 
   assert.match(csSetup, /TargetPath[\s\S]*?watcherExe/);
   assert.match(csSetup, /--launch --relaunch --exit-on-host-close --dir/);

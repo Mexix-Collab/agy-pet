@@ -18,6 +18,7 @@ const DEFAULT_VAULT_STATE = {
   version: 1,
   autoSwitchEnabled: true,
   priorityReturnEnabled: true,
+  autoResumeEnabled: true,
   autoSwitchThresholdPct: 5,
   autoSwitchCooldownSec: 90,
   lastSwitchAtMs: 0,
@@ -845,53 +846,200 @@ function pickRecoveredPriorityAccount(state, nowMs = Date.now(), minRecoveredPct
   return best;
 }
 
-async function fetchQuotaForAccountViaOAuth(account, state, opts = {}) {
-  const paths = resolveSystemPaths(opts);
-  if (!account?.snapshotFile) return { ok: false, reason: 'no-snapshot' };
-  const snapPath = path.join(paths.vaultDir, account.snapshotFile);
-  if (!fs.existsSync(snapPath)) return { ok: false, reason: 'snapshot-missing' };
-  const snap = JSON.parse(fs.readFileSync(snapPath, 'utf8'));
-  const bundle = decodeOAuthTokenBundle(snap?.items?.['antigravityUnifiedStateSync.oauthToken']);
-  const authInfo = parseAuthStatusJson(snap?.items?.antigravityAuthStatus);
-  let accessToken = bundle.accessToken || authInfo?.apiKey || '';
-  const nowSec = Math.floor(Number(opts.nowMs || Date.now()) / 1000);
-  const fetchFn = opts.fetch || globalThis.fetch;
+const AIDEV_QUOTA_USER_AGENT =
+  process.platform === 'darwin'
+    ? 'antigravity/2.38.0 (aidev_client; os_type=darwin; arch=arm64; cl=1003475615)'
+    : 'antigravity/2.38.0 (aidev_client; os_type=windows; arch=amd64; cl=1003475615)';
+const oauthAccessTokenCache = new Map();
+let discoveredOAuthPairsCache = null;
 
-  const clientId = state?.oauthClientId || process.env.AGY_PET_OAUTH_CLIENT_ID || '';
-  const clientSecret = state?.oauthClientSecret || process.env.AGY_PET_OAUTH_CLIENT_SECRET || '';
+function parseWinCredBlob(blobBase64) {
+  if (!blobBase64 || typeof blobBase64 !== 'string') return null;
+  try {
+    const raw = Buffer.from(blobBase64, 'base64');
+    let text = raw.toString('utf8').replace(/^\uFEFF/, '').trim();
+    if (!text.startsWith('{')) text = raw.toString('utf16le').replace(/^\uFEFF/, '').trim();
+    if (!text.startsWith('{')) return null;
+    const obj = JSON.parse(text);
+    const tok = obj.token && typeof obj.token === 'object' ? obj.token : {};
+    const email = String(obj.id_token_email || obj.email || '').trim().toLowerCase();
+    const accessToken = String(obj.access_token || tok.access_token || '').trim();
+    const refreshToken = String(obj.refresh_token || tok.refresh_token || '').trim();
+    let expRaw = tok.expiry ?? obj.expiry ?? obj.expiry_timestamp ?? 0;
+    let expirySec = Number(expRaw);
+    if (!Number.isFinite(expirySec) || expirySec <= 0) {
+      const parsed = Date.parse(String(expRaw || ''));
+      expirySec = Number.isFinite(parsed) ? Math.floor(parsed / 1000) : 0;
+    } else if (expirySec > 1e12) {
+      expirySec = Math.floor(expirySec / 1000);
+    }
+    return { email, accessToken, refreshToken, expirySec };
+  } catch {
+    return null;
+  }
+}
 
-  if ((!accessToken || (bundle.expirySec > 0 && bundle.expirySec <= nowSec + 60)) && bundle.refreshToken && clientId && clientSecret) {
-    const res = await fetchFn('https://oauth2.googleapis.com/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        client_id: clientId,
-        client_secret: clientSecret,
-        refresh_token: bundle.refreshToken,
-        grant_type: 'refresh_token',
-      }).toString(),
-      signal: AbortSignal.timeout(8000),
+function getAntigravityBinaryCandidates(opts = {}) {
+  const candidates = [];
+  const seen = new Set();
+  const addFile = (p) => {
+    if (!p) return;
+    try {
+      const full = path.resolve(String(p));
+      if (!seen.has(full) && fs.existsSync(full) && fs.statSync(full).isFile()) {
+        seen.add(full);
+        candidates.push(full);
+      }
+    } catch {}
+  };
+  if (Array.isArray(opts.antigravityBinaryPaths)) {
+    for (const p of opts.antigravityBinaryPaths) addFile(p);
+  }
+  if (process.env.AGY_PET_ANTIGRAVITY_EXE) {
+    const envExe = process.env.AGY_PET_ANTIGRAVITY_EXE;
+    addFile(envExe);
+    const dir = path.dirname(envExe);
+    addFile(path.join(dir, 'resources', 'bin', 'language_server.exe'));
+    addFile(path.join(dir, 'resources', 'app.asar'));
+  }
+  const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  if ((opts.platform || process.platform) === 'win32') {
+    addFile(path.join(localApp, 'Programs', 'antigravity', 'resources', 'bin', 'language_server.exe'));
+    addFile(path.join(localApp, 'Programs', 'Antigravity', 'resources', 'bin', 'language_server.exe'));
+    addFile(path.join(localApp, 'Programs', 'antigravity', 'resources', 'app.asar'));
+    addFile(path.join(localApp, 'Cockpit Tools', 'cockpit-tools.exe'));
+  } else if ((opts.platform || process.platform) === 'darwin') {
+    addFile('/Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/language_server_macos_arm64');
+    addFile('/Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/language_server_macos_x64');
+    addFile('/Applications/Antigravity.app/Contents/Resources/bin/language_server');
+    addFile('/Applications/Antigravity.app/Contents/Resources/app.asar');
+  }
+  return candidates;
+}
+
+function scanOAuthPairsFromFile(filePath) {
+  const cidSeen = new Set();
+  const secSeen = new Set();
+  const cids = [];
+  const secs = [];
+  const cidRx = /\d{6,20}-[a-z0-9]{10,64}\.apps\.googleusercontent\.com/g;
+  const secRx = /GOCSPX-[A-Za-z0-9_-]{28}/g;
+  try {
+    const chunkSize = 4 * 1024 * 1024;
+    const overlap = 512;
+    const buf = Buffer.allocUnsafe(chunkSize + overlap);
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      let carry = 0;
+      while (true) {
+        const read = fs.readSync(fd, buf, carry, chunkSize, null);
+        if (read <= 0) break;
+        const total = carry + read;
+        const text = buf.subarray(0, total).toString('latin1');
+        for (const m of text.matchAll(cidRx)) {
+          if (!cidSeen.has(m[0])) { cidSeen.add(m[0]); cids.push(m[0]); }
+        }
+        for (const m of text.matchAll(secRx)) {
+          if (!secSeen.has(m[0])) { secSeen.add(m[0]); secs.push(m[0]); }
+        }
+        if (read < chunkSize) break;
+        carry = Math.min(overlap, total);
+        buf.copy(buf, 0, total - carry, total);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {}
+  cids.sort((a, b) => {
+    const ap = a.startsWith('107100606059');
+    const bp = b.startsWith('107100606059');
+    return ap === bp ? 0 : ap ? -1 : 1;
+  });
+  const pairs = [];
+  for (const cid of cids) {
+    for (const sec of secs) pairs.push({ clientId: cid, clientSecret: sec });
+  }
+  return pairs;
+}
+
+function resolveOAuthCandidatePairs(state, opts = {}, forceRescan = false) {
+  if (!forceRescan) {
+    const clientId = String(state?.oauthClientId || process.env.AGY_PET_OAUTH_CLIENT_ID || '').trim();
+    const clientSecret = String(state?.oauthClientSecret || process.env.AGY_PET_OAUTH_CLIENT_SECRET || '').trim();
+    if (clientId && clientSecret) return [{ clientId, clientSecret }];
+  }
+  if (!forceRescan && Array.isArray(discoveredOAuthPairsCache) && discoveredOAuthPairsCache.length > 0 && !opts.antigravityBinaryPaths) {
+    return discoveredOAuthPairsCache;
+  }
+  const found = [];
+  const seen = new Set();
+  for (const binPath of getAntigravityBinaryCandidates(opts)) {
+    for (const pair of scanOAuthPairsFromFile(binPath)) {
+      const k = `${pair.clientId}|${pair.clientSecret}`;
+      if (!seen.has(k)) { seen.add(k); found.push(pair); }
+    }
+    if (found.length > 0) break;
+  }
+  if (found.length > 0 && !opts.antigravityBinaryPaths) discoveredOAuthPairsCache = found;
+  return found;
+}
+
+function parseQuotaSummaryGroupsPayload(data, account, nowMs) {
+  const rawGroups = Array.isArray(data?.groups) ? data.groups : [];
+  if (rawGroups.length === 0) return null;
+  const groups = [];
+  let gem5h = null; let gem5hR = 0; let gemW = null; let gemWR = 0;
+  let cl5h = null; let cl5hR = 0; let clW = null; let clWR = 0;
+  for (const g of rawGroups) {
+    if (!g || typeof g !== 'object') continue;
+    const gName = String(g.displayName || g.name || '').trim() || 'Model Group';
+    const buckets = Array.isArray(g.buckets) ? g.buckets : [];
+    let b5 = null; let b5R = 0; let bW = null; let bWR = 0;
+    for (const b of buckets) {
+      if (!b || typeof b.remainingFraction !== 'number') continue;
+      const pct = Math.max(0, Math.min(100, b.remainingFraction * 100));
+      const rMs = b.resetTime ? Date.parse(b.resetTime) || 0 : 0;
+      const win = String(b.window || '').trim().toLowerCase();
+      const bid = String(b.bucketId || '').trim().toLowerCase();
+      if (win === '5h' || bid.includes('5h')) { b5 = pct; b5R = rMs; }
+      else if (win === 'weekly' || bid.includes('weekly')) { bW = pct; bWR = rMs; }
+    }
+    if (b5 === null && bW === null) continue;
+    groups.push({
+      name: gName,
+      b5hPct: b5,
+      b5hResetAtMs: b5R,
+      bWeekPct: bW,
+      bWeekResetAtMs: bWR,
+      effectivePct: b5 ?? bW ?? 0,
     });
-    if (res.ok) {
-      const tok = await res.json();
-      if (tok?.access_token) accessToken = tok.access_token;
+    const gLow = gName.toLowerCase();
+    if (gLow.includes('gemini')) {
+      if (b5 !== null) { gem5h = b5; gem5hR = b5R; }
+      if (bW !== null) { gemW = bW; gemWR = bWR; }
+    } else if (gLow.includes('claude') || gLow.includes('gpt') || gLow.includes('3p')) {
+      if (b5 !== null) { cl5h = b5; cl5hR = b5R; }
+      if (bW !== null) { clW = bW; clWR = bWR; }
     }
   }
+  if (groups.length === 0) return null;
+  const pri5h = gem5h ?? cl5h;
+  const pri5hR = gem5h !== null ? gem5hR : cl5hR;
+  const priW = gemW ?? clW;
+  const priWR = gemW !== null ? gemWR : clWR;
+  return {
+    updatedAtMs: nowMs,
+    source: 'oauth',
+    fiveHourPct: pri5h !== null ? Math.round(pri5h * 10) / 10 : null,
+    fiveHourResetAtMs: pri5hR,
+    weeklyPct: priW !== null ? Math.round(priW * 10) / 10 : (account?.quota?.weeklyPct ?? null),
+    weeklyResetAtMs: priWR || account?.quota?.weeklyResetAtMs || 0,
+    availableCredits: account?.quota?.availableCredits ?? null,
+    groups,
+  };
+}
 
-  if (!accessToken) return { ok: false, reason: 'token-expired-or-missing' };
-
-  const res = await fetchFn('https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-      'User-Agent': 'antigravity/1.16.5',
-    },
-    body: JSON.stringify({}),
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!res.ok) return { ok: false, reason: `http-${res.status}` };
-  const data = await res.json();
+function parseFetchAvailableModelsPayload(data, account, nowMs) {
   const modelsMap = data?.models || {};
   const groups = [];
   let minPct = 100;
@@ -912,21 +1060,136 @@ async function fetchQuotaForAccountViaOAuth(account, state, opts = {}) {
       effectivePct: pct,
     });
   }
-  if (groups.length === 0) return { ok: false, reason: 'empty-models' };
+  if (groups.length === 0) return null;
+  return {
+    updatedAtMs: nowMs,
+    source: 'oauth',
+    fiveHourPct: minPct,
+    fiveHourResetAtMs: earliestResetMs,
+    weeklyPct: account?.quota?.weeklyPct ?? null,
+    weeklyResetAtMs: account?.quota?.weeklyResetAtMs ?? 0,
+    availableCredits: account?.quota?.availableCredits ?? null,
+    groups,
+  };
+}
+
+async function fetchQuotaForAccountViaOAuth(account, state, opts = {}) {
+  const paths = resolveSystemPaths(opts);
+  if (!account?.snapshotFile) return { ok: false, reason: 'no-snapshot' };
+  const snapPath = path.join(paths.vaultDir, account.snapshotFile);
+  if (!fs.existsSync(snapPath)) return { ok: false, reason: 'snapshot-missing' };
+  const snap = JSON.parse(fs.readFileSync(snapPath, 'utf8'));
+  const bundle = decodeOAuthTokenBundle(snap?.items?.['antigravityUnifiedStateSync.oauthToken']);
+  const authInfo = parseAuthStatusJson(snap?.items?.antigravityAuthStatus);
+  const winCred = parseWinCredBlob(snap?.winCredBlobB64);
+
+  let accessToken = bundle.accessToken || authInfo?.apiKey || winCred?.accessToken || '';
+  const refreshToken = bundle.refreshToken || winCred?.refreshToken || '';
+  let expirySec = bundle.expirySec > 0 ? bundle.expirySec : winCred?.expirySec || 0;
+  const nowSec = Math.floor(Number(opts.nowMs || Date.now()) / 1000);
+  const fetchFn = opts.fetch || globalThis.fetch;
+
+  const emailKey = String(account.email || '').trim().toLowerCase();
+  const cached = !opts.fetch && emailKey ? oauthAccessTokenCache.get(emailKey) : null;
+  if (cached && cached.accessToken && cached.expirySec > nowSec + 90) {
+    accessToken = cached.accessToken;
+    expirySec = cached.expirySec;
+  }
+
+  let discoveredClient = null;
+  const refreshWithPair = async (pair) => {
+    const res = await fetchFn('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: pair.clientId,
+        client_secret: pair.clientSecret,
+        refresh_token: refreshToken,
+        grant_type: 'refresh_token',
+      }).toString(),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (res.ok) {
+      const tok = await res.json();
+      if (tok?.access_token) {
+        const expIn = Number(tok.expires_in || 3599);
+        const nextExp = nowSec + Math.max(300, Number.isFinite(expIn) ? expIn : 3599);
+        if (!opts.fetch && emailKey) oauthAccessTokenCache.set(emailKey, { accessToken: tok.access_token, expirySec: nextExp });
+        return { ok: true, accessToken: tok.access_token, pair };
+      }
+    }
+    let errText = '';
+    try { errText = typeof res.text === 'function' ? await res.text() : ''; } catch {}
+    const invalidClient = errText.includes('invalid_client') || errText.includes('unauthorized_client');
+    return { ok: false, invalidClient };
+  };
+
+  const ensureAccessToken = async (forceRefresh = false) => {
+    if (!forceRefresh && accessToken && !(expirySec > 0 && expirySec <= nowSec + 90)) return accessToken;
+    if (!refreshToken) return accessToken;
+    const pairs = resolveOAuthCandidatePairs(state, opts, false);
+    let sawInvalidClient = false;
+    for (const pair of pairs) {
+      const r = await refreshWithPair(pair);
+      if (r.ok) {
+        accessToken = r.accessToken;
+        discoveredClient = r.pair;
+        return accessToken;
+      }
+      if (r.invalidClient) sawInvalidClient = true;
+    }
+    if (sawInvalidClient) {
+      for (const pair of resolveOAuthCandidatePairs(state, opts, true)) {
+        const r = await refreshWithPair(pair);
+        if (r.ok) {
+          accessToken = r.accessToken;
+          discoveredClient = r.pair;
+          return accessToken;
+        }
+      }
+    }
+    return accessToken;
+  };
+
+  accessToken = await ensureAccessToken(false);
+  if (!accessToken) return { ok: false, reason: 'token-expired-or-missing' };
+
+  const postQuota = async (endpoint, tok) =>
+    fetchFn(`https://daily-cloudcode-pa.googleapis.com/v1internal:${endpoint}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tok}`,
+        'Content-Type': 'application/json',
+        'User-Agent': AIDEV_QUOTA_USER_AGENT,
+      },
+      body: JSON.stringify({}),
+      signal: AbortSignal.timeout(8000),
+    });
 
   const nowMs = Number(opts.nowMs || Date.now());
-  return {
-    ok: true,
-    quota: {
-      updatedAtMs: nowMs,
-      source: 'oauth',
-      fiveHourPct: minPct,
-      fiveHourResetAtMs: earliestResetMs,
-      weeklyPct: account?.quota?.weeklyPct ?? null,
-      weeklyResetAtMs: account?.quota?.weeklyResetAtMs ?? 0,
-      groups,
-    },
-  };
+  let rqsRes = await postQuota('retrieveUserQuotaSummary', accessToken);
+  if (rqsRes.status === 401 && refreshToken) {
+    if (emailKey) oauthAccessTokenCache.delete(emailKey);
+    const nextTok = await ensureAccessToken(true);
+    if (nextTok) rqsRes = await postQuota('retrieveUserQuotaSummary', nextTok);
+  }
+  if (rqsRes.ok) {
+    const rqsData = await rqsRes.json();
+    const summaryQuota = parseQuotaSummaryGroupsPayload(rqsData, account, nowMs);
+    if (summaryQuota) return { ok: true, quota: summaryQuota, discoveredClient };
+    // Mock compatibility: if caller's mock returned fetchAvailableModels shape directly on first call
+    if (rqsData?.models && typeof rqsData.models === 'object') {
+      const modelsQuota = parseFetchAvailableModelsPayload(rqsData, account, nowMs);
+      if (modelsQuota) return { ok: true, quota: modelsQuota, discoveredClient };
+    }
+  }
+
+  const famRes = await postQuota('fetchAvailableModels', accessToken);
+  if (!famRes.ok) return { ok: false, reason: `http-${famRes.status}` };
+  const famData = await famRes.json();
+  const famQuota = parseFetchAvailableModelsPayload(famData, account, nowMs);
+  if (!famQuota) return { ok: false, reason: 'empty-models' };
+  return { ok: true, quota: famQuota, discoveredClient };
 }
 
 async function refreshAllAccountsQuota(opts = {}) {
@@ -934,16 +1197,22 @@ async function refreshAllAccountsQuota(opts = {}) {
   const state = readVaultState(opts);
   const nowMs = Number(opts.nowMs || Date.now());
   let refreshed = 0;
-  for (let i = 0; i < state.accounts.length; i++) {
-    const acc = state.accounts[i];
-    if (!acc.hasSnapshot) continue;
+  let foundClient = null;
+  const jobs = state.accounts.map(async (acc, idx) => {
+    if (!acc.hasSnapshot) return;
     try {
       const res = await fetchQuotaForAccountViaOAuth(acc, state, { ...opts, nowMs });
       if (res.ok && res.quota) {
-        state.accounts[i] = { ...acc, quota: res.quota };
+        state.accounts[idx] = { ...acc, quota: res.quota };
         refreshed++;
+        if (res.discoveredClient && !foundClient) foundClient = res.discoveredClient;
       }
     } catch {}
+  });
+  await Promise.all(jobs);
+  if (foundClient && (!state.oauthClientId || !state.oauthClientSecret)) {
+    state.oauthClientId = foundClient.clientId;
+    state.oauthClientSecret = foundClient.clientSecret;
   }
   writeVaultState(state, opts);
   return { ok: true, refreshed, state };
@@ -1015,6 +1284,80 @@ async function prepareNewAccountLoginLifecycle(opts = {}) {
   return { ok: Boolean(launched), reason: launched ? 'ok' : 'launch-failed', state: nextState };
 }
 
+function readPendingResume(opts = {}) {
+  const { vaultDir } = resolveSystemPaths(opts);
+  const p = path.join(vaultDir, 'pending-resume.json');
+  try {
+    if (!fs.existsSync(p)) return null;
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (!raw || typeof raw !== 'object') return null;
+    const now = Number(opts.nowMs || Date.now());
+    if (Number(raw.expiresAtMs || 0) > 0 && now > Number(raw.expiresAtMs)) {
+      try { fs.unlinkSync(p); } catch {}
+      return null;
+    }
+    const items = (Array.isArray(raw.items) ? raw.items : []).filter(
+      (it) => it && String(it.cascadeId || '').trim() && !it.resumed
+    );
+    if (items.length === 0) {
+      try { fs.unlinkSync(p); } catch {}
+      return null;
+    }
+    return {
+      createdAtMs: Number(raw.createdAtMs || 0),
+      expiresAtMs: Number(raw.expiresAtMs || 0),
+      targetEmail: String(raw.targetEmail || '').trim().toLowerCase(),
+      switchReason: String(raw.switchReason || ''),
+      items,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writePendingResume(plan, opts = {}) {
+  const { vaultDir } = resolveSystemPaths(opts);
+  const p = path.join(vaultDir, 'pending-resume.json');
+  const items = Array.isArray(plan?.items)
+    ? plan.items.filter((it) => it && String(it.cascadeId || '').trim() && !it.resumed)
+    : [];
+  if (!plan || items.length === 0) {
+    try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch {}
+    return null;
+  }
+  const next = {
+    createdAtMs: Number(plan.createdAtMs || Date.now()),
+    expiresAtMs: Number(plan.expiresAtMs || Date.now() + 600000),
+    targetEmail: String(plan.targetEmail || '').trim().toLowerCase(),
+    switchReason: String(plan.switchReason || ''),
+    items: items.map((it) => ({
+      cascadeId: String(it.cascadeId).trim(),
+      title: String(it.title || ''),
+      reason: String(it.reason || 'stopped'),
+      stepCount: Number(it.stepCount || 0),
+      isActivePage: Boolean(it.isActivePage),
+      resumed: Boolean(it.resumed),
+    })),
+  };
+  writeFileAtomic(p, JSON.stringify(next, null, 2) + '\n');
+  return next;
+}
+
+function markPendingResumeHandled(cascadeId, opts = {}) {
+  const clean = String(cascadeId || '').trim();
+  if (!clean) return;
+  const cur = readPendingResume(opts);
+  if (!cur) return;
+  cur.items = cur.items.filter((it) => String(it.cascadeId || '').trim() !== clean);
+  writePendingResume(cur, opts);
+}
+
+function clearPendingResume(opts = {}) {
+  const { vaultDir } = resolveSystemPaths(opts);
+  const p = path.join(vaultDir, 'pending-resume.json');
+  try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch {}
+}
+
 module.exports = {
   AUTH_STATE_KEYS,
   stripForeignIdentityItems,
@@ -1039,4 +1382,8 @@ module.exports = {
   refreshAllAccountsQuota,
   switchAccountWithLifecycle,
   prepareNewAccountLoginLifecycle,
+  readPendingResume,
+  writePendingResume,
+  markPendingResumeHandled,
+  clearPendingResume,
 };

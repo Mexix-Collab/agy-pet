@@ -236,6 +236,9 @@
         contextWindowUsage: agentState.contextWindowUsage || null,
         agentStatus: Number(agentState.status || 0),
         fullyIdle: typeof agentState.fullyIdle === 'boolean' ? agentState.fullyIdle : undefined,
+        lastStepError: agentState.lastStepError || null,
+        latestExecutorTerminationReason: Number(agentState.latestExecutorTerminationReason || 0),
+        waitingSteps: Array.isArray(agentState.waitingSteps) ? agentState.waitingSteps : [],
       },
     };
   }
@@ -1563,31 +1566,110 @@
     const truncationReason = Number(latestCw?.truncationReason || 0);
 
     // Detect active/running or error state for mascot & desktop task progress
-    // Never treat status === 7 / WAITING as active: Antigravity uses WAITING when idle awaiting next user turn!
+    // Official CortexStepStatus enum:
+    // 0:UNSPECIFIED, 1:PENDING, 2:RUNNING, 3:DONE, 4:INVALID, 5:CLEARED, 6:CANCELED, 7:ERROR, 8:GENERATING, 9:WAITING, 11:QUEUED, 12:INTERRUPTED
     const isStepActiveStatus = (stVal) => {
-      if (stVal === 1 || stVal === 2 || stVal === 9) return true;
+      if (stVal === 1 || stVal === 2 || stVal === 8 || stVal === 11) return true;
       if (typeof stVal === 'string') {
         const u = stVal.toUpperCase();
-        return u.includes('RUNNING') || u.includes('PENDING') || u.includes('GENERATING');
+        return u.includes('RUNNING') || u.includes('PENDING') || u.includes('GENERATING') || u.includes('QUEUED');
+      }
+      return false;
+    };
+    const isStepWaitingStatus = (stVal) => {
+      if (stVal === 9) return true;
+      if (typeof stVal === 'string') {
+        return stVal.toUpperCase().includes('WAITING');
+      }
+      return false;
+    };
+    const isStepCanceledStatus = (stVal) => {
+      if (stVal === 6 || stVal === 12) return true;
+      if (typeof stVal === 'string') {
+        const u = stVal.toUpperCase();
+        return u.includes('CANCELED') || u.includes('CANCELLED') || u.includes('INTERRUPTED');
       }
       return false;
     };
     const isStepErrorStatus = (stVal) => {
-      if (stVal === 4 || stVal === 6) return true;
+      if (stVal === 4 || stVal === 6 || stVal === 7 || stVal === 12) return true;
       if (typeof stVal === 'string') {
         const u = stVal.toUpperCase();
-        return u.includes('ERROR') || u.includes('FAILED');
+        return (
+          u.includes('ERROR') ||
+          u.includes('FAILED') ||
+          u.includes('INVALID') ||
+          u.includes('CANCELED') ||
+          u.includes('CANCELLED') ||
+          u.includes('INTERRUPTED')
+        );
       }
       return false;
     };
+    const parseErrorDetailsObj = (rawErr) => {
+      if (!rawErr) return null;
+      if (typeof rawErr === 'string') {
+        const msg = rawErr.trim();
+        if (!msg) return null;
+        return {
+          message: msg,
+          errorCode: 0,
+          isQuotaError: /quota|exhaust|rate.?limit|429/i.test(msg),
+        };
+      }
+      if (typeof rawErr !== 'object') return null;
+      const msg = String(
+        rawErr.userErrorMessage ||
+          rawErr.shortError ||
+          rawErr.message ||
+          rawErr.details ||
+          ''
+      ).trim();
+      const code = Number(rawErr.errorCode || 0);
+      if (!msg && !code && !rawErr.errorId) return null;
+      const combined = `${msg} ${String(rawErr.details || '')}`;
+      return {
+        message: msg || (code ? `Error ${code}` : 'Task error'),
+        errorCode: code,
+        isQuotaError:
+          code === 429 ||
+          /individual quota|model quota|quota reached|quota exhausted|resource_exhausted|rate.?limit/i.test(combined),
+      };
+    };
+    const extractStepErrorDetails = (st) => {
+      if (!st || typeof st !== 'object') return null;
+      const sc = st.step?.case || '';
+      const sv = st.step?.value || {};
+      const candidate = st.error || (sc === 'errorMessage' ? sv.error : null) || sv.error || null;
+      const parsed = parseErrorDetailsObj(candidate);
+      if (parsed) return parsed;
+      if (sc === 'errorMessage') {
+        const fallbackMsg = String(sv.message || sv.shortError || sv.text || '').trim();
+        if (fallbackMsg) return parseErrorDetailsObj(fallbackMsg);
+        return { message: 'Error', errorCode: 0, isQuotaError: false };
+      }
+      return null;
+    };
+    const execMetas = Array.isArray(t?.executorMetadatas)
+      ? t.executorMetadatas
+      : Array.isArray(trajObj?.executorMetadatas)
+      ? trajObj.executorMetadatas
+      : [];
+    const lastExecMeta = execMetas.length > 0 ? execMetas[execMetas.length - 1] : null;
+    const executorTerminationReason = Number(
+      lastExecMeta?.terminationReason || t?.latestExecutorTerminationReason || trajObj?.latestExecutorTerminationReason || 0
+    );
+    const trajLastStepError = parseErrorDetailsObj(t?.lastStepError || trajObj?.lastStepError);
     const trajRunStatus = trajObj?.response?.status ?? trajObj?.status ?? t.status;
     let isRunning = false;
     let isThinking = false;
     let isWaiting = false;
+    let isAskingQuestion = false;
+    let waitingQuestionText = '';
     let hasError = false;
     let hasExplicitActiveSignal = false;
     if (typeof trajRunStatus === 'number') {
-      if (trajRunStatus === 2) {
+      if (trajRunStatus === 2 || trajRunStatus === 4) {
         isRunning = true;
         hasExplicitActiveSignal = true;
       } else if (isStepErrorStatus(trajRunStatus)) {
@@ -1595,14 +1677,14 @@
       }
     } else if (typeof trajRunStatus === 'string') {
       const u = trajRunStatus.toUpperCase();
-      if (u.includes('RUNNING')) {
+      if (u.includes('RUNNING') || u.includes('BUSY')) {
         isRunning = true;
         hasExplicitActiveSignal = true;
       } else if (isStepErrorStatus(u)) {
         hasError = true;
       }
     }
-    if (t.agentStatus === 2 || t.fullyIdle === false) {
+    if (t.agentStatus === 2 || t.agentStatus === 4 || (t.fullyIdle === false && t.agentStatus !== 1)) {
       isRunning = true;
       hasExplicitActiveSignal = true;
     }
@@ -1642,6 +1724,8 @@
     let lastNonMetaStepCase = '';
     let lastNonMetaStepActive = false;
     let lastNonMetaStepError = false;
+    let lastNonMetaStepCanceled = false;
+    let lastErrorInfo = null;
     let lastPlannerHasTools = false;
     let lastPlannerHasResponse = false;
     const activeCheckFloor = Math.max(turnStartIdx, steps.length - 4);
@@ -1798,17 +1882,81 @@
       }
     }
 
+    const resolveStepUnion = (st) => {
+      if (!st || typeof st !== 'object') return { sc: '', sv: {} };
+      if (st.step && typeof st.step === 'object' && st.step.case) {
+        return { sc: String(st.step.case || ''), sv: st.step.value || {} };
+      }
+      if (st.case) {
+        return { sc: String(st.case || ''), sv: st.value || {} };
+      }
+      return { sc: '', sv: {} };
+    };
+    const extractAskQuestionText = (st) => {
+      try {
+        const { sc, sv } = resolveStepUnion(st);
+        if (sc === 'askQuestion' && Array.isArray(sv.questions) && sv.questions.length > 0) {
+          const q = String(sv.questions[0]?.question || '').replace(/\s+/g, ' ').trim();
+          if (q) return q;
+        }
+        const tc = st?.metadata?.toolCall;
+        if (tc && (tc.name === 'ask_question' || tc.name === 'default_api:ask_question') && typeof tc.argumentsJson === 'string') {
+          const parsed = JSON.parse(tc.argumentsJson);
+          if (Array.isArray(parsed?.questions) && parsed.questions.length > 0) {
+            const q = String(parsed.questions[0]?.question || '').replace(/\s+/g, ' ').trim();
+            if (q) return q;
+          }
+        }
+        if (sc === 'plannerResponse' && Array.isArray(sv.toolCalls)) {
+          for (const call of sv.toolCalls) {
+            const tn = String(call?.name || '');
+            if (tn === 'ask_question' || tn === 'default_api:ask_question') {
+              const aObj = call?.args || (typeof call?.argumentsJson === 'string' ? JSON.parse(call.argumentsJson) : null);
+              if (Array.isArray(aObj?.questions) && aObj.questions.length > 0) {
+                const q = String(aObj.questions[0]?.question || '').replace(/\s+/g, ' ').trim();
+                if (q) return q;
+              }
+            }
+          }
+        }
+      } catch {}
+      return '';
+    };
+    const isAskQuestionStep = (st) => {
+      if (!st || typeof st !== 'object') return false;
+      const { sc, sv } = resolveStepUnion(st);
+      const tn = String(st.metadata?.toolCall?.name || '').trim();
+      if (sc === 'askQuestion' || tn === 'ask_question' || tn === 'default_api:ask_question') return true;
+      if (sc === 'plannerResponse' && Array.isArray(sv.toolCalls)) {
+        return sv.toolCalls.some((c) => c?.name === 'ask_question' || c?.name === 'default_api:ask_question');
+      }
+      return false;
+    };
+
     for (let i = 0; i < steps.length; i++) {
       const st = steps[i];
       if (!st) continue;
       const sc = st.step?.case || '';
       const mappedBgId = bgStepIdMap.get(i);
       const stepActive = mappedBgId ? pendingBgTaskIds.has(mappedBgId) : isStepActiveStatus(st.status);
-      if (i >= turnStartIdx && sc && !isUserTurnBoundary(st) && sc !== 'checkpoint' && sc !== 'ephemeralMessage') {
+      const stepWaiting = !stepActive && isStepWaitingStatus(st.status);
+      const stepIsAsk = isAskQuestionStep(st);
+      const stepErrInfo = extractStepErrorDetails(st);
+      const stepIsErr = isStepErrorStatus(st.status) || Boolean(stepErrInfo) || sc === 'errorMessage';
+      const stepIsCanceled = isStepCanceledStatus(st.status);
+      if (i >= turnStartIdx && sc && !isUserTurnBoundary(st) && sc !== 'checkpoint' && (sc !== 'ephemeralMessage' || stepIsErr)) {
         turnSteps++;
         lastNonMetaStepCase = sc;
         lastNonMetaStepActive = stepActive;
-        lastNonMetaStepError = isStepErrorStatus(st.status);
+        lastNonMetaStepError = stepIsErr;
+        lastNonMetaStepCanceled = stepIsCanceled;
+        if (stepErrInfo) lastErrorInfo = stepErrInfo;
+        else if (!stepIsErr && sc === 'plannerResponse') {
+          const pvCheck = st.step?.value || {};
+          if (!isStepActiveStatus(st.status) && !(Array.isArray(pvCheck.toolCalls) && pvCheck.toolCalls.length > 0) && pvCheck.response && String(pvCheck.response).trim()) {
+            lastErrorInfo = null;
+          }
+        }
         if (sc === 'plannerResponse') {
           const pv = st.step?.value || {};
           lastPlannerHasTools = Array.isArray(pv.toolCalls) && pv.toolCalls.length > 0;
@@ -1824,41 +1972,100 @@
           const pv = st.step?.value || {};
           const hasTools = Array.isArray(pv.toolCalls) && pv.toolCalls.length > 0;
           if (!hasTools && !pv.response) isThinking = true;
-          else if (hasTools) hasActiveTool = true;
+          else if (hasTools) {
+            hasActiveTool = true;
+            if (stepIsAsk && i === steps.length - 1) {
+              isWaiting = true;
+              isAskingQuestion = true;
+              const qTxt = extractAskQuestionText(st);
+              if (qTxt) waitingQuestionText = qTxt;
+            }
+          }
         } else if (sc && !isUserTurnBoundary(st) && sc !== 'checkpoint') {
           hasActiveTool = true;
+          if (stepIsAsk) {
+            isWaiting = true;
+            isAskingQuestion = true;
+            const qTxt = extractAskQuestionText(st);
+            if (qTxt) waitingQuestionText = qTxt;
+          }
+        }
+      } else if (i >= activeCheckFloor && stepWaiting && (hasExplicitActiveSignal || executorTerminationReason === 0)) {
+        isWaiting = true;
+        isRunning = true;
+        if (stepIsAsk) {
+          isAskingQuestion = true;
+          const qTxt = extractAskQuestionText(st);
+          if (qTxt) waitingQuestionText = qTxt;
+        }
+      }
+    }
+    const rawWaitingSteps = Array.isArray(t?.waitingSteps) ? t.waitingSteps : Array.isArray(trajObj?.waitingSteps) ? trajObj.waitingSteps : [];
+    if (rawWaitingSteps.length > 0 && !lastNonMetaStepError && executorTerminationReason !== 1 && executorTerminationReason !== 2) {
+      isWaiting = true;
+      isRunning = true;
+      hasExplicitActiveSignal = true;
+      for (const ws of rawWaitingSteps) {
+        if (isAskQuestionStep(ws)) {
+          isAskingQuestion = true;
+          const qTxt = extractAskQuestionText(ws);
+          if (qTxt) waitingQuestionText = qTxt;
         }
       }
     }
     if (lastNonMetaStepError) {
       hasError = true;
     }
-    if (pendingBgTaskIds.size > 0) {
+    if (pendingBgTaskIds.size > 0 && !lastNonMetaStepError && executorTerminationReason !== 1 && executorTerminationReason !== 2 && !trajLastStepError) {
       isRunning = true;
       hasExplicitActiveSignal = true;
       hasActiveTool = true;
     }
+    const lastPlannerCleanDone = Boolean(
+      turnSteps > 0 &&
+        lastNonMetaStepCase === 'plannerResponse' &&
+        !lastNonMetaStepActive &&
+        !lastNonMetaStepError &&
+        !lastPlannerHasTools &&
+        lastPlannerHasResponse &&
+        !hasExplicitActiveSignal &&
+        pendingBgTaskIds.size === 0
+    );
+    if (!lastPlannerCleanDone && !hasExplicitActiveSignal && (executorTerminationReason === 1 || trajLastStepError)) {
+      hasError = true;
+      if (!lastErrorInfo && trajLastStepError) lastErrorInfo = trajLastStepError;
+    }
     if (hasActiveTool) isThinking = false;
     if (
       turnSteps > 0 &&
+      !hasError &&
+      executorTerminationReason !== 1 &&
+      executorTerminationReason !== 2 &&
       ((lastNonMetaStepCase && lastNonMetaStepCase !== 'plannerResponse') ||
         (lastNonMetaStepCase === 'plannerResponse' && lastPlannerHasTools && !lastPlannerHasResponse))
     ) {
       awaitingNextTurn = true;
     }
-    // If the final step of the current turn is a completed plannerResponse with text, no pending tool calls,
-    // and no active background tasks / timers / explicit agent running state, the turn is definitively done
-    if (
-      turnSteps > 0 &&
-      lastNonMetaStepCase === 'plannerResponse' &&
-      !lastNonMetaStepActive &&
-      !lastNonMetaStepError &&
-      !lastPlannerHasTools &&
-      lastPlannerHasResponse &&
-      !hasExplicitActiveSignal
-    ) {
+    const isStopped = Boolean(
+      !hasExplicitActiveSignal &&
+        !lastPlannerCleanDone &&
+        (executorTerminationReason === 2 || lastNonMetaStepCanceled)
+    );
+    // Terminal error or explicit user cancel without an active runner means the turn is definitively NOT running
+    if ((hasError || isStopped) && !hasExplicitActiveSignal) {
       isRunning = false;
       isThinking = false;
+      isWaiting = false;
+      isAskingQuestion = false;
+      awaitingNextTurn = false;
+    }
+    // If the final step of the current turn is a completed plannerResponse with text, no pending tool calls,
+    // and no active background tasks / timers / explicit agent running state, the turn is definitively done
+    if (lastPlannerCleanDone) {
+      isRunning = false;
+      isThinking = false;
+      isWaiting = false;
+      isAskingQuestion = false;
       awaitingNextTurn = false;
       hasError = false;
     }
@@ -1883,9 +2090,10 @@
       ).trim();
       const mappedBgId = bgStepIdMap.get(i);
       const isAct = mappedBgId ? pendingBgTaskIds.has(mappedBgId) : isStepActiveStatus(st.status);
+      const stepIsErr = isStepErrorStatus(st.status) || Boolean(extractStepErrorDetails(st)) || sc === 'errorMessage';
       recentSteps.push({
         type: sc,
-        status: isAct ? 2 : isStepErrorStatus(st.status) ? 4 : 3,
+        status: isAct ? 2 : stepIsErr ? 7 : 3,
         tool: toolName,
         summary,
       });
@@ -2310,10 +2518,16 @@
       isRunning,
       isThinking,
       isWaiting,
+      isAskingQuestion,
+      waitingQuestionText,
       awaitingNextTurn,
       pendingBgTasks: pendingBgTaskIds.size,
       turnSteps,
       hasError,
+      isStopped,
+      terminationReason: executorTerminationReason,
+      lastErrorMessage: lastErrorInfo?.message || '',
+      isQuotaError: Boolean(lastErrorInfo?.isQuotaError),
       activeTaskTitle,
       planSteps,
       currentFocus,

@@ -1178,3 +1178,150 @@ test('analyzeActiveConversation marks in-progress thinking turns and filters 0-t
     'chatStartMetadata should still update live context window usage'
   );
 });
+
+test('analyzeActiveConversation detects CortexStepStatus.ERROR(7), errorMessage, and ExecutorTerminationReason.ERROR without misreporting running', () => {
+  // Case 1: Individual quota reached errorMessage step after an earlier tool call (must NOT stay isRunning/awaitingNextTurn)
+  const quotaTraj = {
+    status: 1, // CascadeRunStatus.IDLE
+    steps: [
+      { status: 3, step: { case: 'userInput', value: { query: 'Optimize code' } } },
+      { status: 3, step: { case: 'plannerResponse', value: { toolCalls: [{ name: 'read_file' }] } } },
+      { status: 3, step: { case: 'generic', value: { output: 'Tool is running as a background task with task id: conv/task-999' } } },
+      {
+        status: 7, // CortexStepStatus.ERROR
+        step: {
+          case: 'errorMessage',
+          value: {
+            error: {
+              errorCode: 429,
+              userErrorMessage: 'Individual quota reached. Please upgrade your subscription to increase your limits.',
+            },
+          },
+        },
+      },
+    ],
+    executorMetadatas: [{ terminationReason: 1 }], // ExecutorTerminationReason.ERROR
+    generatorMetadata: [],
+  };
+  const rQuota = usageCore.analyzeActiveConversation(quotaTraj, { cascadeId: 'err-quota-1' });
+  assert.equal(rQuota.hasError, true);
+  assert.equal(rQuota.isRunning, false);
+  assert.equal(rQuota.isThinking, false);
+  assert.equal(rQuota.isWaiting, false);
+  assert.equal(rQuota.awaitingNextTurn, false);
+  assert.equal(rQuota.isQuotaError, true);
+  assert.match(rQuota.lastErrorMessage, /Individual quota reached/i);
+
+  // Case 2: User-canceled / interrupted step (6 / 12) and terminationReason 2 must report isStopped and not running
+  const stoppedTraj = {
+    status: 1,
+    steps: [
+      { status: 3, step: { case: 'userInput', value: { query: 'Do work' } } },
+      { status: 6, step: { case: 'plannerResponse', value: { thinking: 'Thinking...' } } },
+    ],
+    executorMetadatas: [{ terminationReason: 2 }],
+    generatorMetadata: [],
+  };
+  const rStop = usageCore.analyzeActiveConversation(stoppedTraj, { cascadeId: 'stop-1' });
+  assert.equal(rStop.isRunning, false);
+  assert.equal(rStop.hasError, true);
+  assert.equal(rStop.isStopped, true);
+
+  // Case 3: WAITING (status=9) on an already-IDLE trajectory with error termination must not look running
+  const waitErrTraj = usageCore.normalizeAgentStateToTrajectory(
+    {
+      conversationId: 'wait-err-1',
+      status: 1, // IDLE
+      fullyIdle: true,
+      latestExecutorTerminationReason: 1,
+      lastStepError: { errorCode: 429, shortError: 'Model quota reached' },
+      trajectorySlice: {
+        stepsInSlice: [
+          { status: 3, step: { case: 'userInput', value: { query: 'Test' } } },
+          { status: 9, step: { case: 'runCommand', value: { commandLine: 'echo hi' } } },
+        ],
+      },
+    },
+    'wait-err-1'
+  );
+  const rWaitErr = usageCore.analyzeActiveConversation(waitErrTraj, { cascadeId: 'wait-err-1' });
+  assert.equal(rWaitErr.hasError, true);
+  assert.equal(rWaitErr.isRunning, false);
+  assert.equal(rWaitErr.isQuotaError, true);
+});
+
+test('analyzeActiveConversation detects askQuestion step, ask_question tool call, and waitingSteps', () => {
+  const askStepTraj = {
+    cascadeId: 'ask-step-1',
+    status: 2, // RUNNING
+    steps: [
+      { status: 3, step: { case: 'userInput', value: { query: 'Help' } } },
+      {
+        status: 9, // WAITING
+        step: {
+          case: 'askQuestion',
+          value: { questions: [{ question: '需要保留旧配置吗？' }] },
+        },
+      },
+    ],
+  };
+  const rAskStep = usageCore.analyzeActiveConversation(askStepTraj, { cascadeId: 'ask-step-1' });
+  assert.equal(rAskStep.isRunning, true);
+  assert.equal(rAskStep.isWaiting, true);
+  assert.equal(rAskStep.isAskingQuestion, true);
+  assert.equal(rAskStep.waitingQuestionText, '需要保留旧配置吗？');
+
+  const askToolTraj = {
+    cascadeId: 'ask-tool-1',
+    status: 2, // RUNNING
+    steps: [
+      { status: 3, step: { case: 'userInput', value: { query: 'Check' } } },
+      {
+        status: 2,
+        step: {
+          case: 'plannerResponse',
+          value: {
+            toolCalls: [
+              {
+                name: 'default_api:ask_question',
+                args: { questions: [{ question: '请选择目标分支？' }] },
+              },
+            ],
+          },
+        },
+      },
+    ],
+  };
+  const rAskTool = usageCore.analyzeActiveConversation(askToolTraj, { cascadeId: 'ask-tool-1' });
+  assert.equal(rAskTool.isRunning, true);
+  assert.equal(rAskTool.isWaiting, true);
+  assert.equal(rAskTool.isAskingQuestion, true);
+  assert.equal(rAskTool.waitingQuestionText, '请选择目标分支？');
+
+  const waitingSummaryTraj = usageCore.normalizeAgentStateToTrajectory(
+    {
+      conversationId: 'ask-wait-summary-1',
+      status: 2,
+      waitingSteps: [
+        {
+          status: 9,
+          step: {
+            case: 'askQuestion',
+            value: { questions: [{ question: '确认覆盖生产配置吗？' }] },
+          },
+        },
+      ],
+      trajectorySlice: {
+        stepsInSlice: [
+          { status: 3, step: { case: 'userInput', value: { query: 'Deploy' } } },
+        ],
+      },
+    },
+    'ask-wait-summary-1'
+  );
+  const rWaitingSummary = usageCore.analyzeActiveConversation(waitingSummaryTraj, { cascadeId: 'ask-wait-summary-1' });
+  assert.equal(rWaitingSummary.isRunning, true);
+  assert.equal(rWaitingSummary.isWaiting, true);
+  assert.equal(rWaitingSummary.isAskingQuestion, true);
+  assert.equal(rWaitingSummary.waitingQuestionText, '确认覆盖生产配置吗？');
+});
