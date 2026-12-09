@@ -83,7 +83,7 @@
 ## 🚀 快速開始
 
 > [!TIP]
-> 本 Git 儲存庫僅含輕量原始碼（約 8.6 MB）。請前往 **[Releases](https://github.com/Mexix-Collab/agy-pet/releases)** 直接下載內建完整透明動畫、**無需安裝 Node.js** 的 Windows 獨立安裝程式 `AGY-Pet-v2.2.0-Windows-x64.exe`。
+> 本 Git 儲存庫僅含輕量原始碼（約 8.6 MB）。請前往 **[Releases](https://github.com/Mexix-Collab/agy-pet/releases)** 直接下載內建完整透明動畫、**無需安裝 Node.js** 的 Windows 獨立安裝程式 `AGY-Pet-v2.2.1-Windows-x64.exe`。
 
 ```bash
 # macOS / Linux（Node.js >= 22）

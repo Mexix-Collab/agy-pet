@@ -353,13 +353,20 @@ function updateAccountQuotaFromLive(payload, opts = {}) {
   const existing = idx >= 0 ? state.accounts[idx] : { id: sanitizeAccountId(email), email, hasSnapshot: false };
 
   const rawGroups = Array.isArray(payload?.groups) ? payload.groups : [];
-  const groups = rawGroups.map((g) => {
-    const b5hPct = typeof g?.b5h?.remainingPct === 'number' ? Math.round(g.b5h.remainingPct * 10) / 10 : null;
+  const parsedGroups = rawGroups.map((g) => {
+    let b5hPct = typeof g?.b5h?.remainingPct === 'number' ? Math.round(g.b5h.remainingPct * 10) / 10 : null;
     const b5hSec = Number(g?.b5h?.resetSeconds || 0);
-    const b5hResetAtMs = b5hSec > 0 ? b5hSec * 1000 : Number(g?.b5h?.resetAtMs || 0);
-    const bWeekPct = typeof g?.bWeek?.remainingPct === 'number' ? Math.round(g.bWeek.remainingPct * 10) / 10 : null;
+    let b5hResetAtMs = b5hSec > 0 ? b5hSec * 1000 : Number(g?.b5h?.resetAtMs || 0);
+    let bWeekPct = typeof g?.bWeek?.remainingPct === 'number' ? Math.round(g.bWeek.remainingPct * 10) / 10 : null;
     const bWeekSec = Number(g?.bWeek?.resetSeconds || 0);
-    const bWeekResetAtMs = bWeekSec > 0 ? bWeekSec * 1000 : Number(g?.bWeek?.resetAtMs || 0);
+    let bWeekResetAtMs = bWeekSec > 0 ? bWeekSec * 1000 : Number(g?.bWeek?.resetAtMs || 0);
+    // Repair single-bucket fallback payloads that mistakenly placed <=6h 5h-window quota into bWeek.
+    if (b5hPct == null && bWeekPct != null && bWeekResetAtMs > nowMs && bWeekResetAtMs - nowMs <= 6 * 3600 * 1000) {
+      b5hPct = bWeekPct;
+      b5hResetAtMs = bWeekResetAtMs;
+      bWeekPct = null;
+      bWeekResetAtMs = 0;
+    }
     const eff =
       typeof g?.effectiveRemainingPct === 'number'
         ? Math.round(g.effectiveRemainingPct * 10) / 10
@@ -374,8 +381,86 @@ function updateAccountQuotaFromLive(payload, opts = {}) {
     };
   });
 
+  const hasFullDualGroup = parsedGroups.some((g) => g.b5hPct != null && g.bWeekPct != null);
+  const isPartialLive = Boolean(payload?.fallbackOnly) || !hasFullDualGroup;
+  const prevGroups = Array.isArray(existing.quota?.groups) ? existing.quota.groups : [];
+  const prevHasDual = prevGroups.some(
+    (g) =>
+      g &&
+      typeof g.b5hPct === 'number' &&
+      typeof g.bWeekPct === 'number' &&
+      !(g.bWeekResetAtMs > nowMs && g.bWeekResetAtMs - nowMs <= 6 * 3600 * 1000)
+  );
+
+  let groups = parsedGroups;
+  if (isPartialLive && prevHasDual) {
+    // Merge live 5h/partial observations into existing dual-pool groups without erasing OAuth weekly quotas.
+    let gem5 = null;
+    let gem5R = 0;
+    let gemW = null;
+    let gemWR = 0;
+    let cl5 = null;
+    let cl5R = 0;
+    let clW = null;
+    let clWR = 0;
+    for (const g of parsedGroups) {
+      const gn = String(g.name || '').toLowerCase();
+      const isClaude = gn.includes('claude') || gn.includes('gpt') || gn.includes('opus') || gn.includes('sonnet') || gn.includes('3p');
+      const isGem = !isClaude && (gn.includes('gemini') || gn.includes('argon') || gn.includes('neon') || gn.includes('carbon') || gn.includes('hydrogen'));
+      if (isGem) {
+        if (g.b5hPct != null && (gem5 == null || g.b5hPct < gem5)) {
+          gem5 = g.b5hPct;
+          gem5R = g.b5hResetAtMs;
+        }
+        if (g.bWeekPct != null && (gemW == null || g.bWeekPct < gemW)) {
+          gemW = g.bWeekPct;
+          gemWR = g.bWeekResetAtMs;
+        }
+      } else if (isClaude) {
+        if (g.b5hPct != null && (cl5 == null || g.b5hPct < cl5)) {
+          cl5 = g.b5hPct;
+          cl5R = g.b5hResetAtMs;
+        }
+        if (g.bWeekPct != null && (clW == null || g.bWeekPct < clW)) {
+          clW = g.bWeekPct;
+          clWR = g.bWeekResetAtMs;
+        }
+      }
+    }
+    groups = prevGroups.map((og) => {
+      if (!og) return og;
+      const gn = String(og.name || '').toLowerCase();
+      const copy = { ...og };
+      if (gn.includes('gemini')) {
+        if (gem5 != null) {
+          copy.b5hPct = gem5;
+          if (gem5R > 0) copy.b5hResetAtMs = gem5R;
+        }
+        if (gemW != null) {
+          copy.bWeekPct = gemW;
+          if (gemWR > 0) copy.bWeekResetAtMs = gemWR;
+        }
+      } else if (gn.includes('claude') || gn.includes('gpt') || gn.includes('3p')) {
+        if (cl5 != null) {
+          copy.b5hPct = cl5;
+          if (cl5R > 0) copy.b5hResetAtMs = cl5R;
+        }
+        if (clW != null) {
+          copy.bWeekPct = clW;
+          if (clWR > 0) copy.bWeekResetAtMs = clWR;
+        }
+      }
+      const pList = [copy.b5hPct, copy.bWeekPct].filter((v) => typeof v === 'number');
+      if (pList.length > 0) copy.effectivePct = Math.min(...pList);
+      return copy;
+    });
+  }
+
   const primary5h = groups.find((g) => g.b5hPct != null) || null;
   const primaryWeek = groups.find((g) => g.bWeekPct != null) || null;
+  const existingWeeklyValid =
+    typeof existing.quota?.weeklyPct === 'number' &&
+    !(existing.quota.weeklyResetAtMs > nowMs && existing.quota.weeklyResetAtMs - nowMs <= 6 * 3600 * 1000);
 
   const updated = {
     ...existing,
@@ -389,8 +474,8 @@ function updateAccountQuotaFromLive(payload, opts = {}) {
       source: 'live',
       fiveHourPct: primary5h ? primary5h.b5hPct : existing.quota?.fiveHourPct ?? null,
       fiveHourResetAtMs: primary5h ? primary5h.b5hResetAtMs : existing.quota?.fiveHourResetAtMs ?? 0,
-      weeklyPct: primaryWeek ? primaryWeek.bWeekPct : existing.quota?.weeklyPct ?? null,
-      weeklyResetAtMs: primaryWeek ? primaryWeek.bWeekResetAtMs : existing.quota?.weeklyResetAtMs ?? 0,
+      weeklyPct: primaryWeek ? primaryWeek.bWeekPct : existingWeeklyValid ? existing.quota.weeklyPct : null,
+      weeklyResetAtMs: primaryWeek ? primaryWeek.bWeekResetAtMs : existingWeeklyValid ? existing.quota.weeklyResetAtMs : 0,
       availableCredits:
         typeof payload?.availableCredits === 'number' && Number.isFinite(payload.availableCredits) && payload.availableCredits >= 0
           ? payload.availableCredits

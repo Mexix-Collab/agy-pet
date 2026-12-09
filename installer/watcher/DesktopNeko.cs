@@ -4172,7 +4172,7 @@ namespace AgyClaudeStyle.Watcher
                 }
             }
             catch { }
-            return "2.2.0";
+            return "2.2.1";
         }
 
         private static int CompareSemVer(string a, string b)

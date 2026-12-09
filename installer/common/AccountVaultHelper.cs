@@ -1361,10 +1361,8 @@ namespace AgyClaudeStyle
             AccountQuotaInfo q = new AccountQuotaInfo();
             q.UpdatedAtMs = now;
             q.Source = "live";
-            double? primary5h = null;
-            long primary5hReset = 0;
-            double? primaryW = null;
-            long primaryWReset = 0;
+            List<AccountQuotaGroupInfo> parsedGroups = new List<AccountQuotaGroupInfo>();
+            bool hasFullDualGroup = false;
 
             if (payload.ContainsKey("groups") && payload["groups"] is List<object>)
             {
@@ -1391,24 +1389,114 @@ namespace AgyClaudeStyle
                         long rSec = ToLong(bw.ContainsKey("resetSeconds") ? bw["resetSeconds"] : null, 0);
                         g.BWeekResetAtMs = rSec > 0 ? rSec * 1000L : ToLong(bw.ContainsKey("resetAtMs") ? bw["resetAtMs"] : null, 0);
                     }
+                    // Self-heal fallback payloads that mistakenly put <=6h 5h-window quota into bWeek.
+                    if (!g.B5hPct.HasValue && g.BWeekPct.HasValue && g.BWeekResetAtMs > now && (g.BWeekResetAtMs - now) <= 21600000L)
+                    {
+                        g.B5hPct = g.BWeekPct;
+                        g.B5hResetAtMs = g.BWeekResetAtMs;
+                        g.BWeekPct = null;
+                        g.BWeekResetAtMs = 0L;
+                    }
+                    if (g.B5hPct.HasValue && g.BWeekPct.HasValue) hasFullDualGroup = true;
                     double? eff = gd.ContainsKey("effectiveRemainingPct") ? ToNullableDouble(gd["effectiveRemainingPct"]) : null;
                     g.EffectivePct = eff.HasValue ? eff.Value : (g.B5hPct.HasValue ? g.B5hPct.Value : (g.BWeekPct.HasValue ? g.BWeekPct.Value : 0));
-                    q.Groups.Add(g);
+                    parsedGroups.Add(g);
+                }
+            }
 
-                    if (!primary5h.HasValue && g.B5hPct.HasValue)
+            bool fallbackOnlyFlag = payload.ContainsKey("fallbackOnly") && Equals(payload["fallbackOnly"], true);
+            bool isPartialLive = fallbackOnlyFlag || !hasFullDualGroup;
+            bool prevHasDual = HasCompleteDualPoolQuota(rec.Quota, now);
+
+            if (isPartialLive && prevHasDual && rec.Quota != null && rec.Quota.Groups != null)
+            {
+                double? gem5 = null; long gem5R = 0; double? gemW = null; long gemWR = 0;
+                double? cl5 = null; long cl5R = 0; double? clW = null; long clWR = 0;
+                for (int pi = 0; pi < parsedGroups.Count; pi++)
+                {
+                    AccountQuotaGroupInfo pg = parsedGroups[pi];
+                    string gn = (pg.Name ?? "").ToLowerInvariant();
+                    bool isClaude = gn.IndexOf("claude", StringComparison.Ordinal) >= 0
+                        || gn.IndexOf("gpt", StringComparison.Ordinal) >= 0
+                        || gn.IndexOf("opus", StringComparison.Ordinal) >= 0
+                        || gn.IndexOf("sonnet", StringComparison.Ordinal) >= 0
+                        || gn.IndexOf("3p", StringComparison.Ordinal) >= 0;
+                    bool isGem = !isClaude && (gn.IndexOf("gemini", StringComparison.Ordinal) >= 0
+                        || gn.IndexOf("argon", StringComparison.Ordinal) >= 0
+                        || gn.IndexOf("neon", StringComparison.Ordinal) >= 0
+                        || gn.IndexOf("carbon", StringComparison.Ordinal) >= 0
+                        || gn.IndexOf("hydrogen", StringComparison.Ordinal) >= 0);
+                    if (isGem)
                     {
-                        primary5h = Math.Round(g.B5hPct.Value, 1);
-                        primary5hReset = g.B5hResetAtMs;
+                        if (pg.B5hPct.HasValue && (!gem5.HasValue || pg.B5hPct.Value < gem5.Value)) { gem5 = pg.B5hPct; gem5R = pg.B5hResetAtMs; }
+                        if (pg.BWeekPct.HasValue && (!gemW.HasValue || pg.BWeekPct.Value < gemW.Value)) { gemW = pg.BWeekPct; gemWR = pg.BWeekResetAtMs; }
                     }
-                    if (!primaryW.HasValue && g.BWeekPct.HasValue)
+                    else if (isClaude)
                     {
-                        primaryW = Math.Round(g.BWeekPct.Value, 1);
-                        primaryWReset = g.BWeekResetAtMs;
+                        if (pg.B5hPct.HasValue && (!cl5.HasValue || pg.B5hPct.Value < cl5.Value)) { cl5 = pg.B5hPct; cl5R = pg.B5hResetAtMs; }
+                        if (pg.BWeekPct.HasValue && (!clW.HasValue || pg.BWeekPct.Value < clW.Value)) { clW = pg.BWeekPct; clWR = pg.BWeekResetAtMs; }
                     }
+                }
+                for (int oi = 0; oi < rec.Quota.Groups.Count; oi++)
+                {
+                    AccountQuotaGroupInfo og = rec.Quota.Groups[oi];
+                    if (og == null) continue;
+                    AccountQuotaGroupInfo ng = new AccountQuotaGroupInfo();
+                    ng.Name = og.Name;
+                    ng.B5hPct = og.B5hPct;
+                    ng.B5hResetAtMs = og.B5hResetAtMs;
+                    ng.BWeekPct = og.BWeekPct;
+                    ng.BWeekResetAtMs = og.BWeekResetAtMs;
+                    string ogn = (og.Name ?? "").ToLowerInvariant();
+                    if (ogn.IndexOf("gemini", StringComparison.Ordinal) >= 0)
+                    {
+                        if (gem5.HasValue) { ng.B5hPct = gem5; if (gem5R > 0) ng.B5hResetAtMs = gem5R; }
+                        if (gemW.HasValue) { ng.BWeekPct = gemW; if (gemWR > 0) ng.BWeekResetAtMs = gemWR; }
+                    }
+                    else if (ogn.IndexOf("claude", StringComparison.Ordinal) >= 0 || ogn.IndexOf("gpt", StringComparison.Ordinal) >= 0 || ogn.IndexOf("3p", StringComparison.Ordinal) >= 0)
+                    {
+                        if (cl5.HasValue) { ng.B5hPct = cl5; if (cl5R > 0) ng.B5hResetAtMs = cl5R; }
+                        if (clW.HasValue) { ng.BWeekPct = clW; if (clWR > 0) ng.BWeekResetAtMs = clWR; }
+                    }
+                    if (ng.B5hPct.HasValue && ng.BWeekPct.HasValue) ng.EffectivePct = Math.Min(ng.B5hPct.Value, ng.BWeekPct.Value);
+                    else if (ng.B5hPct.HasValue) ng.EffectivePct = ng.B5hPct.Value;
+                    else if (ng.BWeekPct.HasValue) ng.EffectivePct = ng.BWeekPct.Value;
+                    else ng.EffectivePct = og.EffectivePct;
+                    q.Groups.Add(ng);
+                }
+            }
+            else
+            {
+                for (int pi = 0; pi < parsedGroups.Count; pi++)
+                {
+                    q.Groups.Add(parsedGroups[pi]);
+                }
+            }
+
+            double? primary5h = null;
+            long primary5hReset = 0;
+            double? primaryW = null;
+            long primaryWReset = 0;
+            for (int gi = 0; gi < q.Groups.Count; gi++)
+            {
+                AccountQuotaGroupInfo gg = q.Groups[gi];
+                if (!primary5h.HasValue && gg.B5hPct.HasValue)
+                {
+                    primary5h = Math.Round(gg.B5hPct.Value, 1);
+                    primary5hReset = gg.B5hResetAtMs;
+                }
+                if (!primaryW.HasValue && gg.BWeekPct.HasValue)
+                {
+                    primaryW = Math.Round(gg.BWeekPct.Value, 1);
+                    primaryWReset = gg.BWeekResetAtMs;
                 }
             }
             if (!primary5h.HasValue && rec.Quota != null) { primary5h = rec.Quota.FiveHourPct; primary5hReset = rec.Quota.FiveHourResetAtMs; }
-            if (!primaryW.HasValue && rec.Quota != null) { primaryW = rec.Quota.WeeklyPct; primaryWReset = rec.Quota.WeeklyResetAtMs; }
+            if (!primaryW.HasValue && rec.Quota != null && rec.Quota.WeeklyPct.HasValue && IsValidWeeklyWindow(rec.Quota.WeeklyResetAtMs, now))
+            {
+                primaryW = rec.Quota.WeeklyPct;
+                primaryWReset = rec.Quota.WeeklyResetAtMs;
+            }
             q.FiveHourPct = primary5h;
             q.FiveHourResetAtMs = primary5hReset;
             q.WeeklyPct = primaryW;
@@ -2464,6 +2552,43 @@ namespace AgyClaudeStyle
             return true;
         }
 
+        private static bool IsValidWeeklyWindow(long resetAtMs, long nowMs)
+        {
+            if (resetAtMs <= 0) return true;
+            return (resetAtMs - nowMs) > 21600000L;
+        }
+
+        public static bool HasCompleteDualPoolQuota(AccountQuotaInfo q, long nowMs)
+        {
+            if (q == null || q.Groups == null || q.Groups.Count == 0) return false;
+            bool hasDualGroup = false;
+            for (int i = 0; i < q.Groups.Count; i++)
+            {
+                AccountQuotaGroupInfo g = q.Groups[i];
+                if (g == null) continue;
+                if (g.B5hPct.HasValue && g.BWeekPct.HasValue && IsValidWeeklyWindow(g.BWeekResetAtMs, nowMs))
+                {
+                    hasDualGroup = true;
+                    break;
+                }
+            }
+            return hasDualGroup;
+        }
+
+        public static bool HasCompleteDualPoolForEmail(AccountVaultState st, string email, long nowMs)
+        {
+            if (st == null || st.Accounts == null || string.IsNullOrEmpty(email)) return false;
+            for (int i = 0; i < st.Accounts.Count; i++)
+            {
+                AccountRecordInfo acc = st.Accounts[i];
+                if (acc != null && string.Equals(acc.Email, email, StringComparison.OrdinalIgnoreCase))
+                {
+                    return HasCompleteDualPoolQuota(acc.Quota, nowMs);
+                }
+            }
+            return false;
+        }
+
         private static bool HasAnyQuotaStaleOrResetDue(AccountVaultState st, long nowMs, long staleThresholdMs)
         {
             if (st == null || st.Accounts == null) return false;
@@ -2472,6 +2597,7 @@ namespace AgyClaudeStyle
                 AccountRecordInfo acc = st.Accounts[i];
                 if (acc == null || !acc.HasSnapshot || string.IsNullOrEmpty(acc.SnapshotFile)) continue;
                 if (acc.Quota == null || acc.Quota.UpdatedAtMs <= 0) return true;
+                if (!HasCompleteDualPoolQuota(acc.Quota, nowMs)) return true;
                 long updated = acc.Quota.UpdatedAtMs;
                 if (staleThresholdMs > 0 && (nowMs - updated) >= staleThresholdMs) return true;
                 if (acc.Quota.FiveHourResetAtMs > 0 && nowMs >= acc.Quota.FiveHourResetAtMs && updated < acc.Quota.FiveHourResetAtMs)
@@ -2536,6 +2662,7 @@ namespace AgyClaudeStyle
                 bool activeFreshLive = isActive &&
                     acc.Quota != null &&
                     string.Equals(acc.Quota.Source, "live", StringComparison.OrdinalIgnoreCase) &&
+                    HasCompleteDualPoolQuota(acc.Quota, nowMs) &&
                     (nowMs - acc.Quota.UpdatedAtMs) < liveWindowMs &&
                     !(acc.Quota.FiveHourResetAtMs > 0 && nowMs >= acc.Quota.FiveHourResetAtMs && acc.Quota.UpdatedAtMs < acc.Quota.FiveHourResetAtMs);
                 if (activeFreshLive) continue;
@@ -2832,6 +2959,7 @@ namespace AgyClaudeStyle
                         // 若刚刚 15s 内前端已回写最新 live 数据则不覆盖；其余场景采纳最新双池实测
                         long protectWindowMs = forceAll ? 15000L : 60000L;
                         if (a.Quota != null && string.Equals(a.Quota.Source, "live", StringComparison.OrdinalIgnoreCase) &&
+                            HasCompleteDualPoolQuota(a.Quota, mergeNowMs) &&
                             (mergeNowMs - a.Quota.UpdatedAtMs) < protectWindowMs &&
                             !(a.Quota.FiveHourResetAtMs > 0 && mergeNowMs >= a.Quota.FiveHourResetAtMs && a.Quota.UpdatedAtMs < a.Quota.FiveHourResetAtMs))
                         {

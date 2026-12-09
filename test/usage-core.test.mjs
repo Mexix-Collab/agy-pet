@@ -291,9 +291,32 @@ test('estimateTextTokens, normalizeQuotaData, and getActiveQuotaInfo handle CJK,
     }
   );
   assert.ok(qData.groups.length >= 2);
+  assert.equal(qData.isFallbackOnly, true);
+  assert.equal(qData.groups[0].b5h.remainingPct, 75);
+  assert.equal(qData.groups[0].b5h.window, '5h');
+  assert.equal(qData.groups[0].bWeek, null);
   const activeArgon = usageCore.getActiveQuotaInfo(qData, 'Gemini 4 Argon (High)');
   assert.ok(activeArgon);
   assert.equal(Math.round(activeArgon.effectiveRemainingPct), 75);
+
+  const longWinData = usageCore.normalizeQuotaData(
+    null,
+    {
+      userStatus: {
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            {
+              label: 'Gemini 4 Pro (High)',
+              quotaInfo: { remainingFraction: 0.4, resetTime: { seconds: String(Math.floor(Date.now() / 1000) + 48 * 3600) } },
+            },
+          ],
+        },
+      },
+    }
+  );
+  assert.equal(longWinData.groups[0].b5h, null);
+  assert.equal(longWinData.groups[0].bWeek.window, 'weekly');
+  assert.equal(longWinData.groups[0].bWeek.remainingPct, 40);
 });
 
 test('analyzeActiveConversation splits chatMsgTokens and toolResultsTokens without double-counting and attaches subagent telemetry', () => {

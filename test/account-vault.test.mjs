@@ -990,3 +990,156 @@ public static class Driver {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('fallback live quota update preserves existing OAuth dual-pool weekly quotas and heals mislabeled 5h windows (JS & C#)', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pet-dual-guard-'));
+  try {
+    const email = 'active-dual@gmail.com';
+    const future4h = Math.floor(Date.now() / 1000) + 4 * 3600;
+    const future4d = Math.floor(Date.now() / 1000) + 96 * 3600;
+    vault.writeVaultState(
+      {
+        version: 1,
+        activeEmail: email,
+        accounts: [
+          {
+            id: vault.sanitizeAccountId(email),
+            email,
+            hasSnapshot: true,
+            snapshotFile: 'snap.json',
+            quota: {
+              updatedAtMs: Date.now() - 10000,
+              source: 'oauth',
+              fiveHourPct: 90,
+              fiveHourResetAtMs: future4h * 1000,
+              weeklyPct: 22.5,
+              weeklyResetAtMs: future4d * 1000,
+              groups: [
+                {
+                  name: 'Gemini Models',
+                  b5hPct: 90,
+                  b5hResetAtMs: future4h * 1000,
+                  bWeekPct: 22.5,
+                  bWeekResetAtMs: future4d * 1000,
+                  effectivePct: 22.5,
+                },
+                {
+                  name: 'Claude and GPT models',
+                  b5hPct: 100,
+                  b5hResetAtMs: future4h * 1000,
+                  bWeekPct: 80,
+                  bWeekResetAtMs: future4d * 1000,
+                  effectivePct: 80,
+                },
+              ],
+            },
+          },
+        ],
+      },
+      { testRoot: tmpRoot, platform: 'win32' }
+    );
+
+    // Simulate 2.39.0 fallback live update (only 5h window, plus one legacy-style mislabeled 4h bWeek)
+    const updated = vault.updateAccountQuotaFromLive(
+      {
+        email,
+        fallbackOnly: true,
+        groups: [
+          { groupName: 'Gemini 4 Neon', b5h: { remainingPct: 66.7, resetSeconds: future4h }, bWeek: null, effectiveRemainingPct: 66.7 },
+          { groupName: 'Claude Opus 5.5', b5h: null, bWeek: { remainingPct: 98.0, resetSeconds: future4h + 1800 }, effectiveRemainingPct: 98.0 },
+        ],
+      },
+      { testRoot: tmpRoot, platform: 'win32' }
+    );
+    assert.equal(updated.quota.groups.length, 2);
+    assert.equal(updated.quota.groups[0].b5hPct, 66.7);
+    assert.equal(updated.quota.groups[0].bWeekPct, 22.5, 'must preserve existing Gemini weekly quota');
+    assert.equal(updated.quota.groups[1].b5hPct, 98.0, 'must reclassify <=6h window into Claude 5h bucket');
+    assert.equal(updated.quota.groups[1].bWeekPct, 80, 'must preserve existing Claude weekly quota');
+    assert.equal(updated.quota.fiveHourPct, 66.7);
+    assert.equal(updated.quota.weeklyPct, 22.5);
+
+    if (process.platform === 'win32') {
+      const winDir = process.env.WINDIR || 'C:\\Windows';
+      const csc = [
+        path.join(winDir, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+        path.join(winDir, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe'),
+      ].find((p) => fs.existsSync(p));
+      if (csc) {
+        const driverCs = path.join(tmpRoot, 'DualGuardDriver.cs');
+        const driverExe = path.join(tmpRoot, 'DualGuardDriver.exe');
+        fs.writeFileSync(
+          driverCs,
+          `using System;
+using System.Collections.Generic;
+using AgyClaudeStyle;
+class Program {
+    static int Main() {
+        long now = AccountVaultHelper.NowMs();
+        long f4h = now + 4L * 3600L * 1000L;
+        long f4d = now + 96L * 3600L * 1000L;
+        var st = AccountVaultHelper.ReadVaultState();
+        var acc = st.Accounts[0];
+        if (!AccountVaultHelper.HasCompleteDualPoolQuota(acc.Quota, now)) throw new Exception("expected complete dual pool");
+
+        var payload = new Dictionary<string, object>(StringComparer.Ordinal);
+        payload["email"] = "${email}";
+        payload["fallbackOnly"] = true;
+        var g1 = new Dictionary<string, object>(StringComparer.Ordinal);
+        g1["groupName"] = "Gemini 4 Neon";
+        g1["b5h"] = new Dictionary<string, object>(StringComparer.Ordinal) { { "remainingPct", 61.5 }, { "resetAtMs", f4h } };
+        var g2 = new Dictionary<string, object>(StringComparer.Ordinal);
+        g2["groupName"] = "Claude Opus 5.5";
+        g2["bWeek"] = new Dictionary<string, object>(StringComparer.Ordinal) { { "remainingPct", 95.0 }, { "resetAtMs", f4h } };
+        payload["groups"] = new List<object> { g1, g2 };
+        AccountVaultHelper.UpdateAccountQuotaFromLive(payload);
+
+        var after = AccountVaultHelper.ReadVaultState().Accounts[0];
+        if (after.Quota.Groups.Count != 2) throw new Exception("expected 2 dual pool groups preserved");
+        if (Math.Abs(after.Quota.Groups[0].B5hPct.Value - 61.5) > 0.1 || Math.Abs(after.Quota.Groups[0].BWeekPct.Value - 22.5) > 0.1)
+            throw new Exception("Gemini dual pool mismatch");
+        if (Math.Abs(after.Quota.Groups[1].B5hPct.Value - 95.0) > 0.1 || Math.Abs(after.Quota.Groups[1].BWeekPct.Value - 80.0) > 0.1)
+            throw new Exception("Claude dual pool mismatch");
+
+        // Now simulate corrupted single-bucket live record: ShouldRefreshOnWakeOrMenu must return true to heal via OAuth
+        after.Quota.Groups.Clear();
+        var badG = new AccountQuotaGroupInfo();
+        badG.Name = "Gemini 4 Neon";
+        badG.BWeekPct = 66.7;
+        badG.BWeekResetAtMs = f4h;
+        after.Quota.Groups.Add(badG);
+        var stMut = AccountVaultHelper.ReadVaultState();
+        stMut.Accounts[0] = after;
+        AccountVaultHelper.WriteVaultState(stMut);
+        if (!AccountVaultHelper.ShouldRefreshOnWakeOrMenu(now)) throw new Exception("corrupted dual pool must trigger wake/menu OAuth heal");
+        return 0;
+    }
+}`,
+          'utf8'
+        );
+        execFileSync(
+          csc,
+          [
+            '/nologo',
+            '/utf8output',
+            '/platform:x64',
+            `/out:${driverExe}`,
+            '/r:System.dll',
+            '/r:System.Core.dll',
+            '/r:System.Net.Http.dll',
+            path.join(ROOT_DIR, 'installer', 'common', 'MiniJson.cs'),
+            path.join(ROOT_DIR, 'installer', 'common', 'AccountVaultHelper.cs'),
+            driverCs,
+          ],
+          { stdio: 'pipe' }
+        );
+        execFileSync(driverExe, [], {
+          env: { ...process.env, AGY_CS_TEST_SYSTEM_ROOT: tmpRoot },
+          encoding: 'utf8',
+        });
+      }
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

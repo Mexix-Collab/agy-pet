@@ -1456,15 +1456,42 @@
       const us = userState?.userStatus || userState || {};
       const email = String(us.email || us.user?.email || '').trim().toLowerCase();
       const name = String(us.name || '').trim();
-      sendAccountAction({
-        type: 'syncLiveQuota',
-        email,
-        name,
-        planName: String(quotaData.planName || ''),
-        tierName: String(quotaData.tierName || ''),
-        availableCredits: typeof quotaData.credits?.availableCredits === 'number' ? quotaData.credits.availableCredits : null,
-        groups: Array.isArray(quotaData.groups) ? quotaData.groups : [],
-      });
+      const snapAccs = Array.isArray(accountsSnapshot?.accounts) ? accountsSnapshot.accounts : [];
+      const snapAct =
+        (email && snapAccs.find((a) => String(a?.email || '').toLowerCase() === email)) ||
+        snapAccs.find((a) => a && a.isActive) ||
+        null;
+      const snapHasDualWeekly = Boolean(
+        snapAct &&
+          snapAct.hasSnapshot &&
+          (typeof snapAct.geminiWeeklyPct === 'number' || typeof snapAct.claudeWeeklyPct === 'number')
+      );
+      let shouldSkipFallbackSync = false;
+      if (quotaData.isFallbackOnly && snapHasDualWeekly && Array.isArray(quotaData.groups)) {
+        const curMin5 = quotaData.groups.reduce(
+          (acc, g) => (typeof g?.b5h?.remainingPct === 'number' ? Math.min(acc, g.b5h.remainingPct) : acc),
+          100
+        );
+        const snapMin5 = [snapAct.gemini5hPct, snapAct.claude5hPct, snapAct.fiveHourPct]
+          .filter((v) => typeof v === 'number')
+          .reduce((a, b) => Math.min(a, b), 100);
+        // Avoid overwriting dual-pool snapshots on older watchers when fallback single-window 5h barely changed.
+        if (Math.abs(curMin5 - snapMin5) < 2 && curMin5 > Number(accountsSnapshot?.autoSwitchThresholdPct ?? 5)) {
+          shouldSkipFallbackSync = true;
+        }
+      }
+      if (!shouldSkipFallbackSync) {
+        sendAccountAction({
+          type: 'syncLiveQuota',
+          email,
+          name,
+          planName: String(quotaData.planName || ''),
+          tierName: String(quotaData.tierName || ''),
+          availableCredits: typeof quotaData.credits?.availableCredits === 'number' ? quotaData.credits.availableCredits : null,
+          fallbackOnly: Boolean(quotaData.isFallbackOnly),
+          groups: Array.isArray(quotaData.groups) ? quotaData.groups : [],
+        });
+      }
 
       const activeQ = getActiveQuotaForInfo(quotaData, crabState.anchor) || quotaData.groups?.[0] || null;
       const remPct = activeQ && typeof activeQ.effectiveRemainingPct === 'number' ? activeQ.effectiveRemainingPct : null;
@@ -1707,8 +1734,16 @@
         if (typeof h.svc?.retrieveUserQuotaSummary === 'function') {
           raw = await h.svc.retrieveUserQuotaSummary({});
         }
+        const st = h.store?.getState?.() || null;
+        if (!raw && st?.modelQuotaApi?.queries && typeof st.modelQuotaApi.queries === 'object') {
+          for (const qEntry of Object.values(st.modelQuotaApi.queries)) {
+            if (qEntry?.status === 'fulfilled' && Array.isArray(qEntry.data?.groups) && qEntry.data.groups.length > 0) {
+              raw = qEntry.data;
+              break;
+            }
+          }
+        }
         if (typeof usageCore.normalizeQuotaData === 'function') {
-          const st = h.store?.getState?.() || null;
           cachedQuotaData = usageCore.normalizeQuotaData(raw, st, st?.credits || null, getLang());
           syncQuotaAndCheckAutoSwitch(cachedQuotaData, st);
         }
@@ -1960,7 +1995,16 @@
       (Array.isArray(cachedQuotaData?.groups) && cachedQuotaData.groups.length > 0 ? cachedQuotaData.groups[0] : null);
     const fmtNum = (n) => (Math.abs(n - Math.round(n)) < 0.05 ? String(Math.round(n)) : n.toFixed(1));
 
-    if (activeQuota && typeof activeQuota.effectiveRemainingPct === 'number') {
+    const snapAccs = Array.isArray(accountsSnapshot?.accounts) ? accountsSnapshot.accounts : [];
+    const snapActive = snapAccs.find((a) => a && a.isActive) || null;
+    const snapHasDualWeekly = Boolean(
+      snapActive &&
+        (typeof snapActive.geminiWeeklyPct === 'number' ||
+          typeof snapActive.claudeWeeklyPct === 'number' ||
+          typeof snapActive.weeklyPct === 'number')
+    );
+
+    if (activeQuota && typeof activeQuota.effectiveRemainingPct === 'number' && !(cachedQuotaData?.isFallbackOnly && snapHasDualWeekly)) {
       const allGroups = Array.isArray(cachedQuotaData?.groups) && cachedQuotaData.groups.length > 0
         ? cachedQuotaData.groups
         : [activeQuota];
@@ -2065,10 +2109,7 @@
       };
     }
 
-    // 冷启动阶段若前端 retrieveUserQuotaSummary 尚未返回，优先使用 accountsSnapshot 中当前活跃账号的双池数据，确保与桌面宠物显示完全一致
-    const snapAccs = Array.isArray(accountsSnapshot?.accounts) ? accountsSnapshot.accounts : [];
-    const snapActive = snapAccs.find((a) => a && a.isActive) || null;
-    if (snapActive && (typeof snapActive.gemini5hPct === 'number' || typeof snapActive.claude5hPct === 'number' || typeof snapActive.fiveHourPct === 'number')) {
+    if (snapActive && (typeof snapActive.gemini5hPct === 'number' || typeof snapActive.claude5hPct === 'number' || typeof snapActive.fiveHourPct === 'number' || typeof snapActive.geminiWeeklyPct === 'number' || typeof snapActive.claudeWeeklyPct === 'number')) {
       const sLines = [];
       const tierStr = String(snapActive.tierBadge || snapActive.tierName || snapActive.planName || '').trim();
       sLines.push(zh ? `【全池额度${tierStr ? ` · ${tierStr}` : ''}】` : `[All Pools${tierStr ? ` · ${tierStr}` : ''}]`);
@@ -2413,7 +2454,28 @@
         }
       `;
     } else if (activeHudTab === 'quotas') {
-      const groups = Array.isArray(cachedQuotaData?.groups) ? cachedQuotaData.groups : [];
+      let groups = Array.isArray(cachedQuotaData?.groups) ? cachedQuotaData.groups : [];
+      if (cachedQuotaData?.isFallbackOnly) {
+        const snapAct = (Array.isArray(accountsSnapshot?.accounts) ? accountsSnapshot.accounts : []).find((a) => a && a.isActive) || null;
+        if (snapAct && (typeof snapAct.geminiWeeklyPct === 'number' || typeof snapAct.claudeWeeklyPct === 'number' || typeof snapAct.gemini5hPct === 'number' || typeof snapAct.claude5hPct === 'number')) {
+          const synth = [];
+          const mkB = (pct, resetTxt, win) =>
+            typeof pct === 'number' ? { window: win, disabled: false, remainingPct: pct, resetIn: resetTxt || '' } : null;
+          if (typeof snapAct.gemini5hPct === 'number' || typeof snapAct.geminiWeeklyPct === 'number') {
+            const b5 = mkB(snapAct.gemini5hPct, snapAct.gemini5hResetText, '5h');
+            const bW = mkB(snapAct.geminiWeeklyPct, snapAct.geminiWeeklyResetText, 'weekly');
+            const vals = [snapAct.gemini5hPct, snapAct.geminiWeeklyPct].filter((v) => typeof v === 'number');
+            synth.push({ groupName: 'Gemini Models', b5h: b5, bWeek: bW, effectiveRemainingPct: Math.min(...vals) });
+          }
+          if (typeof snapAct.claude5hPct === 'number' || typeof snapAct.claudeWeeklyPct === 'number') {
+            const b5 = mkB(snapAct.claude5hPct, snapAct.claude5hResetText, '5h');
+            const bW = mkB(snapAct.claudeWeeklyPct, snapAct.claudeWeeklyResetText, 'weekly');
+            const vals = [snapAct.claude5hPct, snapAct.claudeWeeklyPct].filter((v) => typeof v === 'number');
+            synth.push({ groupName: 'Claude and GPT models', b5h: b5, bWeek: bW, effectiveRemainingPct: Math.min(...vals) });
+          }
+          if (synth.length > 0) groups = synth;
+        }
+      }
       tabBodyHtml = `
         <div class="ag-cs-ctx-sec-title">${escapeHtml(ui.quotaPoolsTitle || 'Model Quota Pools Remaining')}</div>
         ${

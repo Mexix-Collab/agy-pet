@@ -772,6 +772,7 @@ namespace AgyClaudeStyle.Watcher
                 DateTime lastLoginPageLogUtc = DateTime.MinValue;
                 long lastAutoSwitchAttemptMs = 0;
                 long lastMenuAutoRefreshMs = 0;
+                long lastLiveDualHealMs = 0;
                 int resumingPendingFlag = 0;
                 string pendingSwitchWelcome = "";
                 ManualResetEventSlim exitEvent = new ManualResetEventSlim(false);
@@ -1858,6 +1859,22 @@ namespace AgyClaudeStyle.Watcher
                                             }
                                         }
                                         Task ignoredPush = Task.Run(() => pushAccountsSnapshotAsync());
+                                        long hNow = AccountVaultHelper.NowMs();
+                                        if (!string.IsNullOrEmpty(afterSt.ActiveEmail) &&
+                                            !AccountVaultHelper.HasCompleteDualPoolForEmail(afterSt, afterSt.ActiveEmail, hNow) &&
+                                            (hNow - lastLiveDualHealMs) >= 20000L)
+                                        {
+                                            lastLiveDualHealMs = hNow;
+                                            Task ignoredHeal = Task.Run(async delegate()
+                                            {
+                                                try
+                                                {
+                                                    int healed = await AccountVaultHelper.RefreshAllAccountsQuotaAsync().ConfigureAwait(false);
+                                                    if (healed > 0) await pushAccountsSnapshotAsync().ConfigureAwait(false);
+                                                }
+                                                catch { }
+                                            });
+                                        }
                                     }
                                     else if (string.Equals(reqType, "requestList", StringComparison.Ordinal))
                                     {

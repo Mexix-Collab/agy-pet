@@ -2,6 +2,12 @@
 
 All notable changes to **AGY Pet (`agy-pet`)** (derived from `0DNANCY/agy-claude-style`) are documented in this file.
 
+## [v2.2.1] - 2026-12-09
+
+### 🔧 修复当前账号双池额度与周额度显示异常
+- **修复 `clientModelConfigs` 降级窗口误标（`usage-core.js` / `ui-runtime.js`）**：Antigravity `2.39.0` 前端移除 `retrieveUserQuotaSummary` 后，降级读取模型配额时改为按重置时间区分 `5h`（`<= 6h`）与 `weekly`（`> 6h`），不再将 `4~5 小时` 的 5h 重置窗口误写为「周额度」；优先尝试读取 `modelQuotaApi` 缓存及后端 `accountsSnapshot` 完整双池展示。
+- **双池保护与 OAuth 缺池自愈（`account-vault.js` / `AccountVaultHelper.cs` / `Program.cs`）**：`syncLiveQuota` 收到降级单桶更新时增量合入现有 `Gemini Models` / `Claude and GPT models` 的 `5h` 窗口并完整保留真实周额度；修复 `ShouldRefreshOnWakeOrMenu` 与 `RefreshAllAccountsQuotaDetailedAsync`，缺双池或曾被误标破坏的活跃账号不再被 `live` 保护窗跳过，自动通过 OAuth 拉回完整双池。
+
 ## [v2.2.0] - 2026-12-09
 
 ### ⚡ Antigravity 2.39.0 兼容与启动卡死彻底根除

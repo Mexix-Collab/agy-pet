@@ -2684,16 +2684,21 @@
       resetSeconds: Math.floor(tsSec(m.quotaInfo?.resetTime)),
     }));
 
-    if (groups.length === 0 && modelConfigs.length > 0) {
+    const isFallbackOnly = groups.length === 0 && modelConfigs.length > 0;
+    if (isFallbackOnly) {
+      const nowSec = Math.floor(Date.now() / 1000);
       const seenFamilies = new Map();
       for (const mc of modelConfigs) {
         if (mc.disabled || typeof mc.remainingPct !== 'number') continue;
         const family = mc.label.replace(/\s*\((?:Low|Medium|High|XHigh|Max)\)\s*$/i, '').trim() || mc.label;
         if (!seenFamilies.has(family)) {
-          const bWeek = {
+          // Antigravity clientModelConfigs expose a single constrained quota window per model (mostly 5h).
+          // Classify >6h reset windows as weekly and <=6h (or unknown) as 5h so 5h windows are never mislabeled as weekly.
+          const isWeeklyWin = mc.resetSeconds > 0 && mc.resetSeconds - nowSec > 6 * 3600;
+          const bucket = {
             id: mc.modelIdStr || 'model',
             name: family,
-            window: 'weekly',
+            window: isWeeklyWin ? 'weekly' : '5h',
             disabled: false,
             remainingPct: mc.remainingPct,
             resetSeconds: mc.resetSeconds,
@@ -2704,10 +2709,11 @@
             name: family,
             groupName: family,
             desc: '',
-            buckets: [bWeek],
-            b5h: null,
-            bWeek,
+            buckets: [bucket],
+            b5h: isWeeklyWin ? null : bucket,
+            bWeek: isWeeklyWin ? bucket : null,
             effectiveRemainingPct: mc.remainingPct,
+            isFallbackOnly: true,
           });
         }
       }
@@ -2728,6 +2734,7 @@
     return {
       groups,
       modelConfigs,
+      isFallbackOnly,
       tierName: String(tier.name || planInfo.planName || ''),
       planName: String(planInfo.planName || ''),
       credits: {
